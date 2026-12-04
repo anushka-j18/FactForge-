@@ -427,3 +427,106 @@ def test_repeated_fallback_calls_are_deterministic():
     second = synth.synthesize("Query", sub_qs, claims, sources=sources)
 
     assert first.model_dump() == second.model_dump()
+
+
+def test_synthesis_passes_1024_max_new_tokens_when_supported():
+    from src.models.qwen_model import QwenModel
+
+    sources = _make_sources()
+    sub_qs = _make_sub_questions()
+    claims = _make_claims(sources)
+
+    class BudgetAwareQwen:
+        def __init__(self) -> None:
+            self.calls: List[Dict[str, Any]] = []
+
+        def generate_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            max_new_tokens: int | None = None,
+        ) -> Dict[str, Any]:
+            self.calls.append(
+                {
+                    "system": system_prompt,
+                    "user": user_prompt,
+                    "max_new_tokens": max_new_tokens,
+                }
+            )
+            return _valid_qwen_payload()
+
+    budget_qwen = BudgetAwareQwen()
+    synth = ReportSynthesizer(qwen_model=budget_qwen, use_mock=False)
+    report = synth.synthesize("Query", sub_qs, claims, sources=sources)
+
+    assert report.synthesis_mode == "qwen"
+    assert len(budget_qwen.calls) == 1
+    assert budget_qwen.calls[0]["max_new_tokens"] == 1024
+
+    class KwargsQwen:
+        def __init__(self) -> None:
+            self.kwargs_seen: List[Dict[str, Any]] = []
+
+        def generate_json(self, system_prompt: str, user_prompt: str, **kwargs: Any) -> Dict[str, Any]:
+            self.kwargs_seen.append(kwargs)
+            return _valid_qwen_payload()
+
+    kwargs_qwen = KwargsQwen()
+    synth_kwargs = ReportSynthesizer(qwen_model=kwargs_qwen, use_mock=False)
+    synth_kwargs.synthesize("Query", sub_qs, claims, sources=sources)
+    assert kwargs_qwen.kwargs_seen == [{"max_new_tokens": 1024}]
+
+    # Verify real QwenModel receives 1024 during synthesis while its default remains 512.
+    class _DummyModel:
+        def eval(self) -> None:
+            return None
+
+    class _DummyTok:
+        eos_token_id = 0
+
+    real_shape_qwen = QwenModel(model=_DummyModel(), tokenizer=_DummyTok())
+    assert real_shape_qwen.max_new_tokens == 512
+
+    seen_budgets: List[Any] = []
+    import json as _json
+
+    def fake_generate_text(system_prompt: str, user_prompt: str, max_new_tokens: Any = None) -> str:
+        seen_budgets.append(max_new_tokens)
+        return _json.dumps(_valid_qwen_payload())
+
+    real_shape_qwen.generate_text = fake_generate_text  # type: ignore[method-assign]
+    ReportSynthesizer(qwen_model=real_shape_qwen, use_mock=False).synthesize(
+        "Query", sub_qs, claims, sources=sources
+    )
+    real_shape_qwen.generate_json("sys", "user")
+
+    assert seen_budgets == [1024, None]
+    assert real_shape_qwen.max_new_tokens == 512
+
+
+def test_internal_type_error_is_not_retried_and_triggers_fallback():
+    sources = _make_sources()
+    sub_qs = _make_sub_questions()
+    claims = _make_claims(sources)
+
+    class BuggyBudgetQwen:
+        def __init__(self) -> None:
+            self.call_count = 0
+
+        def generate_json(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            max_new_tokens: int | None = None,
+        ) -> Dict[str, Any]:
+            self.call_count += 1
+            raise TypeError("internal generation TypeError")
+
+    buggy = BuggyBudgetQwen()
+    report = ReportSynthesizer(qwen_model=buggy, use_mock=False).synthesize(
+        "Query", sub_qs, claims, sources=sources
+    )
+
+    assert buggy.call_count == 1
+    assert report.synthesis_mode == "deterministic_fallback"
+    assert any("internal generation TypeError" in lim for lim in report.limitations)

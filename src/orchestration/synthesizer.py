@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
@@ -41,6 +42,25 @@ class ReportSynthesizer:
     """
 
     _SOURCE_ID_PATTERN = re.compile(r"\bSRC-[A-Za-z0-9_-]+\b")
+    _SYNTHESIS_MAX_NEW_TOKENS = 1024
+
+    @staticmethod
+    def _supports_max_new_tokens(generate_fn: Any) -> bool:
+        """Return True if a generate_json callable accepts a `max_new_tokens` argument."""
+        try:
+            sig = inspect.signature(generate_fn)
+        except (TypeError, ValueError):
+            return False
+
+        params = sig.parameters
+        if "max_new_tokens" in params:
+            return params["max_new_tokens"].kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
 
     def __init__(
         self,
@@ -640,10 +660,17 @@ class ReportSynthesizer:
         )
 
         try:
-            raw_json = self.qwen.generate_json(
-                system_prompt=SYNTHESIS_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-            )
+            if self._supports_max_new_tokens(self.qwen.generate_json):
+                raw_json = self.qwen.generate_json(
+                    system_prompt=SYNTHESIS_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    max_new_tokens=self._SYNTHESIS_MAX_NEW_TOKENS,
+                )
+            else:
+                raw_json = self.qwen.generate_json(
+                    system_prompt=SYNTHESIS_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                )
             return self._validate_and_build_qwen_report(
                 raw_json=raw_json,
                 original_query=original_query,

@@ -117,3 +117,88 @@ def test_empty_claim():
 
     with pytest.raises(ValueError):
         verifier.verify("", "Some evidence")
+
+
+def test_system_prompt_enforces_quotation_contract():
+    prompt = ClaimVerifier.SYSTEM_PROMPT
+    prompt_lower = prompt.lower()
+
+    assert "use only the supplied source evidence" in prompt_lower
+    assert "never invent, paraphrase, reconstruct, or combine quotations" in prompt_lower
+    assert "supported or contradicted" in prompt_lower
+    assert "exact contiguous quotation copied verbatim" in prompt_lower
+    assert "insufficient_evidence" in prompt_lower
+    assert 'empty string "" for "evidence_quote"' in prompt_lower
+    assert "choose insufficient_evidence rather than inventing a quotation" in prompt_lower
+    assert '"verdict"' in prompt
+    assert '"reasoning"' in prompt
+    assert '"evidence_quote"' in prompt
+
+
+def test_strict_quotation_validation_remains_enforced():
+    evidence = (
+        "PostgreSQL provides full ACID transactions. "
+        "It also supports MVCC concurrency cleanly."
+    )
+
+    # Empty evidence_quote with INSUFFICIENT_EVIDENCE succeeds cleanly
+    verifier_insufficient = ClaimVerifier(
+        MockQwen(
+            {
+                "verdict": "INSUFFICIENT_EVIDENCE",
+                "reasoning": "Does not mention sharding.",
+                "evidence_quote": "",
+            }
+        )
+    )
+    res_insufficient = verifier_insufficient.verify(
+        "PostgreSQL uses MongoDB shards.", evidence
+    )
+    assert res_insufficient["verdict"] == "INSUFFICIENT_EVIDENCE"
+    assert res_insufficient["evidence_quote"] == ""
+
+    # Whitespace/case-normalized verbatim contiguous substring succeeds
+    verifier_verbatim = ClaimVerifier(
+        MockQwen(
+            {
+                "verdict": "SUPPORTED",
+                "reasoning": "Supported verbatim.",
+                "evidence_quote": "postgresql provides   full acid transactions.",
+            }
+        )
+    )
+    res_verbatim = verifier_verbatim.verify(
+        "PostgreSQL provides full ACID transactions.", evidence
+    )
+    assert res_verbatim["verdict"] == "SUPPORTED"
+
+    # Paraphrased, combined non-contiguous, or non-verbatim quotes still raise ValueError
+    for bad_quote in (
+        "PostgreSQL offers complete ACID transaction guarantees.",
+        "PostgreSQL provides full ACID transactions. It also supports MVCC.",
+        "Non-existent quote",
+    ):
+        verifier_bad = ClaimVerifier(
+            MockQwen(
+                {
+                    "verdict": "SUPPORTED",
+                    "reasoning": "Claim appears supported.",
+                    "evidence_quote": bad_quote,
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="quotation not found"):
+            verifier_bad.verify("PostgreSQL provides ACID transactions.", evidence)
+
+    # Even with INSUFFICIENT_EVIDENCE, non-empty ungrounded text is still rejected
+    verifier_bad_insuf = ClaimVerifier(
+        MockQwen(
+            {
+                "verdict": "INSUFFICIENT_EVIDENCE",
+                "reasoning": "Not mentioned.",
+                "evidence_quote": "No relevant quote in passage.",
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="quotation not found"):
+        verifier_bad_insuf.verify("PostgreSQL uses shards.", evidence)

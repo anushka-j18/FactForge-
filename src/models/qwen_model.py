@@ -178,29 +178,27 @@ class QwenModel:
             result = json.loads(response)
 
         except json.JSONDecodeError:
+            # Handle extra text before/after the single root JSON object without
+            # scanning into nested child objects if the root object is broken.
+            stripped = response.lstrip()
+            if stripped.startswith("["):
+                raise ValueError(
+                    "Qwen response must be a JSON object."
+                )
 
-            # Handle extra text surrounding a JSON object.
-            decoder = json.JSONDecoder()
-
-            result = None
-
-            for index, character in enumerate(response):
-
-                if character == "{":
-
-                    try:
-                        result, _ = decoder.raw_decode(
-                            response[index:]
-                        )
-                        break
-
-                    except json.JSONDecodeError:
-                        continue
-
-            if result is None:
+            start_index = response.find("{")
+            if start_index == -1:
                 raise ValueError(
                     f"Qwen did not return valid JSON: {response}"
                 )
+
+            decoder = json.JSONDecoder()
+            try:
+                result, _ = decoder.raw_decode(response[start_index:])
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Qwen did not return valid JSON (incomplete or malformed root object): {response}"
+                ) from exc
 
         if not isinstance(result, dict):
             raise ValueError(
