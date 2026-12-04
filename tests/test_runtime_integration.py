@@ -182,6 +182,12 @@ def test_run_from_query_end_to_end_pipeline(shared_mock_pipeline: FactForgePipel
     assert result.summary["verification_mode"] == "mock"
     assert result.summary["is_mock_research"] is True
     assert result.summary["is_mock_verification"] is True
+    assert result.summary["pipeline_completed"] is True
+    assert result.summary["all_claims_terminal"] is True
+    assert result.summary["all_claims_resolved"] is True
+    assert result.summary["has_unresolved_contradictions"] is False
+    assert result.summary["has_exhausted_retries"] is False
+    assert result.summary["resolution_status"] == "resolved"
     assert result.summary["verification_succeeded"] is True
     assert result.summary["empty_retrieval"] is False
 
@@ -363,6 +369,12 @@ def test_run_from_query_empty_sources_never_marked_successful(
     assert len(result.validation["errors"]) >= 1
     assert len(result.validation["warnings"]) >= 1
     assert result.summary["empty_retrieval"] is True
+    assert result.summary["pipeline_completed"] is False
+    assert result.summary["all_claims_terminal"] is False
+    assert result.summary["all_claims_resolved"] is False
+    assert result.summary["has_unresolved_contradictions"] is False
+    assert result.summary["has_exhausted_retries"] is False
+    assert result.summary["resolution_status"] == "incomplete"
     assert result.summary["verification_succeeded"] is False
     assert result.synthesized_report is not None
     assert len(result.synthesized_report.limitations) >= 1
@@ -389,6 +401,12 @@ def test_run_from_query_handles_expected_retrieval_error_and_propagates_bugs(
     assert result.validation["is_valid"] is False
     assert len(result.validation["errors"]) >= 1
     assert result.summary["empty_retrieval"] is True
+    assert result.summary["pipeline_completed"] is False
+    assert result.summary["all_claims_terminal"] is False
+    assert result.summary["all_claims_resolved"] is False
+    assert result.summary["has_unresolved_contradictions"] is False
+    assert result.summary["has_exhausted_retries"] is False
+    assert result.summary["resolution_status"] == "incomplete"
     assert result.summary["verification_succeeded"] is False
     assert "DNS lookup failed" in result.summary["research_error"]
     assert result.synthesized_report is None
@@ -541,7 +559,13 @@ def test_cli_mock_query_json_zero_network_calls(
     assert stdout_payload["summary"]["is_mock_search"] is True
     assert stdout_payload["summary"]["is_mock_verification"] is True
     assert stdout_payload["summary"]["empty_retrieval"] is False
-    assert stdout_payload["summary"]["verification_succeeded"] is True
+    assert stdout_payload["summary"]["pipeline_completed"] is True
+    assert stdout_payload["summary"]["all_claims_terminal"] is True
+    assert stdout_payload["summary"]["all_claims_resolved"] is False
+    assert stdout_payload["summary"]["has_unresolved_contradictions"] is True
+    assert stdout_payload["summary"]["has_exhausted_retries"] is True
+    assert stdout_payload["summary"]["resolution_status"] == "completed_with_unresolved"
+    assert stdout_payload["summary"]["verification_succeeded"] is False
     assert stdout_payload["synthesized_report"]["executive_summary"]
 
 
@@ -617,6 +641,12 @@ def test_empty_fixture_searcher_still_fails_validation(
     assert result_empty_catalog.status == "validation_failed"
     assert result_empty_catalog.validation["is_valid"] is False
     assert result_empty_catalog.summary["empty_retrieval"] is True
+    assert result_empty_catalog.summary["pipeline_completed"] is False
+    assert result_empty_catalog.summary["all_claims_terminal"] is False
+    assert result_empty_catalog.summary["all_claims_resolved"] is False
+    assert result_empty_catalog.summary["has_unresolved_contradictions"] is False
+    assert result_empty_catalog.summary["has_exhausted_retries"] is False
+    assert result_empty_catalog.summary["resolution_status"] == "incomplete"
     assert result_empty_catalog.summary["verification_succeeded"] is False
     assert result_empty_catalog.summary["is_mock_search"] is True
 
@@ -627,5 +657,11 @@ def test_empty_fixture_searcher_still_fails_validation(
     assert result_unmatched.status == "validation_failed"
     assert result_unmatched.validation["is_valid"] is False
     assert result_unmatched.summary["empty_retrieval"] is True
+    assert result_unmatched.summary["pipeline_completed"] is False
+    assert result_unmatched.summary["all_claims_terminal"] is False
+    assert result_unmatched.summary["all_claims_resolved"] is False
+    assert result_unmatched.summary["has_unresolved_contradictions"] is False
+    assert result_unmatched.summary["has_exhausted_retries"] is False
+    assert result_unmatched.summary["resolution_status"] == "incomplete"
     assert result_unmatched.summary["verification_succeeded"] is False
 

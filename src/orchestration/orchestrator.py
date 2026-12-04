@@ -115,6 +115,48 @@ class FactForgeOrchestrator:
             return ExhaustionReason.NO_USABLE_NEW_SOURCES
         return ExhaustionReason.UNRESOLVED_AFTER_NEW_EVIDENCE
 
+    @staticmethod
+    def _build_resolution_summary(
+        *,
+        pipeline_completed: bool,
+        claim_results: List[OrchestratedClaimResult],
+        status_counts: Dict[str, int],
+        retry_exhausted_count: int,
+    ) -> Dict[str, Any]:
+        """Compute execution vs. claim-resolution status flags for OrchestrationRunResult.summary."""
+        has_claims = len(claim_results) > 0
+        all_claims_terminal = has_claims and all(
+            c.final_state in ClaimStateMachine.TERMINAL_STATES for c in claim_results
+        )
+        all_claims_resolved = (
+            pipeline_completed
+            and has_claims
+            and retry_exhausted_count == 0
+            and all(
+                c.effective_status in ("supported", "partially_supported")
+                for c in claim_results
+            )
+        )
+        has_unresolved_contradictions = status_counts.get("contradicted", 0) > 0
+        has_exhausted_retries = retry_exhausted_count > 0
+
+        if not pipeline_completed or not has_claims:
+            resolution_status = "incomplete"
+        elif all_claims_resolved:
+            resolution_status = "resolved"
+        else:
+            resolution_status = "completed_with_unresolved"
+
+        return {
+            "pipeline_completed": pipeline_completed,
+            "all_claims_terminal": all_claims_terminal,
+            "all_claims_resolved": all_claims_resolved,
+            "has_unresolved_contradictions": has_unresolved_contradictions,
+            "has_exhausted_retries": has_exhausted_retries,
+            "resolution_status": resolution_status,
+            "verification_succeeded": all_claims_resolved,
+        }
+
     def run(
         self,
         research_input: str | Path | Dict[str, Any],
@@ -188,6 +230,12 @@ class FactForgeOrchestrator:
                     "total_dispatched_retries": 0,
                     "unresolved_retry_count": 0,
                     "transition_count": len(transitions),
+                    **self._build_resolution_summary(
+                        pipeline_completed=False,
+                        claim_results=[],
+                        status_counts={},
+                        retry_exhausted_count=0,
+                    ),
                 },
             )
 
@@ -535,5 +583,11 @@ class FactForgeOrchestrator:
                 "transition_count": len(transitions),
                 "overall_confidence": avg_conf,
                 "overall_confidence_label": overall_label,
+                **self._build_resolution_summary(
+                    pipeline_completed=True,
+                    claim_results=claim_results,
+                    status_counts=status_counts,
+                    retry_exhausted_count=retry_exhausted_count,
+                ),
             },
         )

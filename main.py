@@ -164,8 +164,17 @@ def print_orchestrated_summary(result: OrchestrationRunResult) -> None:
     print("=" * 64)
     print(f"FactForge Orchestrated Verification ({result.mode} mode)")
     print("=" * 64)
+    summary = result.summary
     print(f"Query : {result.original_query}")
     print(f"Status: {result.status}")
+    print(
+        "Execution & Resolution: "
+        f"pipeline_completed={summary.get('pipeline_completed', result.status == 'completed')}, "
+        f"resolution_status={summary.get('resolution_status', 'unknown')}, "
+        f"verification_succeeded={summary.get('verification_succeeded', False)}, "
+        f"unresolved_contradictions={summary.get('has_unresolved_contradictions', False)}, "
+        f"exhausted_retries={summary.get('has_exhausted_retries', False)}"
+    )
 
     validation = result.validation
     val_summary = validation.get("summary", {})

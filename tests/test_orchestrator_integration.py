@@ -240,6 +240,13 @@ def test_complete_mock_orchestration_workflow_and_evidence_isolation():
     assert result.summary["partially_supported"] == 1
     assert result.summary["contradicted"] == 1
     assert result.summary["resolved_on_retry"] == 1
+    assert result.summary["pipeline_completed"] is True
+    assert result.summary["all_claims_terminal"] is True
+    assert result.summary["all_claims_resolved"] is False
+    assert result.summary["has_unresolved_contradictions"] is True
+    assert result.summary["has_exhausted_retries"] is True
+    assert result.summary["resolution_status"] == "completed_with_unresolved"
+    assert result.summary["verification_succeeded"] is False
 
     by_id = {c.claim_id: c for c in result.claims}
 
@@ -287,6 +294,13 @@ def test_validation_failure_halts_before_verification_and_logs_transitions():
     assert result.validation["is_valid"] is False
     assert result.claims == []
     assert result.synthesized_report is None
+    assert result.summary["pipeline_completed"] is False
+    assert result.summary["all_claims_terminal"] is False
+    assert result.summary["all_claims_resolved"] is False
+    assert result.summary["has_unresolved_contradictions"] is False
+    assert result.summary["has_exhausted_retries"] is False
+    assert result.summary["resolution_status"] == "incomplete"
+    assert result.summary["verification_succeeded"] is False
     assert verifier.entailment_calls == []
     assert all(
         r.to_state == ClaimLifecycleState.VALIDATION_FAILED
@@ -349,6 +363,14 @@ def test_claim_resolved_after_retry_2():
     assert c.retry_history[0].resolved is False
     assert c.retry_history[1].resolved is True
     assert result.summary["resolved_on_retry"] == 1
+    assert result.status == "completed"
+    assert result.summary["pipeline_completed"] is True
+    assert result.summary["all_claims_terminal"] is True
+    assert result.summary["all_claims_resolved"] is True
+    assert result.summary["has_unresolved_contradictions"] is False
+    assert result.summary["has_exhausted_retries"] is False
+    assert result.summary["resolution_status"] == "resolved"
+    assert result.summary["verification_succeeded"] is True
 
 
 def test_provider_exception_and_empty_source_outcomes_preserved():
@@ -375,6 +397,14 @@ def test_provider_exception_and_empty_source_outcomes_preserved():
     assert c.retry_history[0].outcome == RetryOutcome.PROVIDER_ERROR
     assert "TimeoutError" in (c.retry_history[0].error or "")
     assert c.retry_history[1].outcome == RetryOutcome.NO_USABLE_NEW_SOURCES
+    assert result.status == "completed"
+    assert result.summary["pipeline_completed"] is True
+    assert result.summary["all_claims_terminal"] is True
+    assert result.summary["all_claims_resolved"] is False
+    assert result.summary["has_unresolved_contradictions"] is False
+    assert result.summary["has_exhausted_retries"] is True
+    assert result.summary["resolution_status"] == "completed_with_unresolved"
+    assert result.summary["verification_succeeded"] is False
 
 
 def test_max_retries_0_1_and_2_configurations():
@@ -522,6 +552,12 @@ def test_cli_mock_orchestrate_json_and_flags(tmp_path, capsys):
     assert exit_code_text == 0
     stdout_text = capsys.readouterr().out
     assert "FactForge Orchestrated Verification" in stdout_text
+    assert "Execution & Resolution:" in stdout_text
+    assert "pipeline_completed=True" in stdout_text
+    assert "resolution_status=completed_with_unresolved" in stdout_text
+    assert "verification_succeeded=False" in stdout_text
+    assert "unresolved_contradictions=True" in stdout_text
+    assert "exhausted_retries=True" in stdout_text
     assert "Executive Summary" not in stdout_text
 
     # Reject invalid --max-retries

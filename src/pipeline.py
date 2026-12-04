@@ -477,6 +477,12 @@ class FactForgePipeline:
                     "unresolved_retry_count": 0,
                     "transition_count": 0,
                     "empty_retrieval": True,
+                    "pipeline_completed": False,
+                    "all_claims_terminal": False,
+                    "all_claims_resolved": False,
+                    "has_unresolved_contradictions": False,
+                    "has_exhausted_retries": False,
+                    "resolution_status": "incomplete",
                     "verification_succeeded": False,
                     "research_error": err_msg,
                     "research_mode": research_mode_label,
@@ -531,6 +537,12 @@ class FactForgePipeline:
             val_summary["total_warnings"] = len(warnings)
             result.validation["summary"] = val_summary
             result.summary["empty_retrieval"] = True
+            result.summary["pipeline_completed"] = False
+            result.summary["all_claims_terminal"] = False
+            result.summary["all_claims_resolved"] = False
+            result.summary["has_unresolved_contradictions"] = False
+            result.summary["has_exhausted_retries"] = False
+            result.summary["resolution_status"] = "incomplete"
             result.summary["verification_succeeded"] = False
 
             if result.synthesized_report is not None:
@@ -542,7 +554,15 @@ class FactForgePipeline:
                     result.synthesized_report.limitations.append(empty_msg)
         else:
             result.summary["empty_retrieval"] = False
-            result.summary["verification_succeeded"] = result.status == "completed"
+            if result.status != "completed":
+                result.summary["pipeline_completed"] = False
+                result.summary["all_claims_resolved"] = False
+                result.summary["resolution_status"] = "incomplete"
+                result.summary["verification_succeeded"] = False
+            else:
+                result.summary["verification_succeeded"] = bool(
+                    result.summary.get("all_claims_resolved", False)
+                )
 
         if (
             is_mock_research
