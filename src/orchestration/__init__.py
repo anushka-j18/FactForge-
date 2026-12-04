@@ -28,9 +28,11 @@ from .state_machine import (
     InvalidStateTransitionError,
     TransitionLogger,
 )
+from .synthesizer import CitationGroundingError, ReportSynthesizer
 
 __all__ = [
     "ClaimLifecycleState",
+    "CitationGroundingError",
     "ClaimStateMachine",
     "ConfidenceBreakdown",
     "ConfidenceScore",
@@ -40,6 +42,7 @@ __all__ = [
     "NullResearchProvider",
     "OrchestratedClaimResult",
     "OrchestrationRunResult",
+    "ReportSynthesizer",
     "ResearchProvider",
     "ResearchProviderInput",
     "ResearchProviderOutput",
