@@ -21,8 +21,21 @@ def build_parser() -> argparse.ArgumentParser:
         "-i",
         "--input",
         type=Path,
-        default=DEFAULT_INPUT,
-        help=f"Path to research output JSON (default: {DEFAULT_INPUT})",
+        default=None,
+        help=f"Path to research output JSON (default when --query is omitted: {DEFAULT_INPUT})",
+    )
+    parser.add_argument(
+        "-q",
+        "--query",
+        type=str,
+        default=None,
+        help="Natural-language question to run end-to-end (ResearchAgent -> Verification -> Orchestration).",
+    )
+    parser.add_argument(
+        "--sources-per-subquestion",
+        type=int,
+        default=None,
+        help="Number of sources to retrieve per sub-question when --query is set.",
     )
     parser.add_argument(
         "-o",
@@ -163,8 +176,13 @@ def print_orchestrated_summary(result: OrchestrationRunResult) -> None:
     )
 
     if not validation.get("is_valid"):
+        for warn in validation.get("warnings", []):
+            print(f"  [WARN] {warn}")
         for err in validation.get("errors", []):
             print(f"  [ERROR] {err}")
+        if result.synthesized_report is not None:
+            print("-" * 64)
+            print(f"Executive Summary: {result.synthesized_report.executive_summary}")
         return
 
     print(
@@ -225,9 +243,33 @@ def print_orchestrated_summary(result: OrchestrationRunResult) -> None:
     )
 
 
+def _emit_orchestrated_output(
+    orchestrated: OrchestrationRunResult,
+    args: argparse.Namespace,
+) -> int:
+    payload = orchestrated.model_dump(mode="json")
+
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    if args.print_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print_orchestrated_summary(orchestrated)
+
+    return 0 if orchestrated.status == "completed" else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.query is not None and args.input is not None:
+        parser.error("Cannot specify both --query and --input.")
+
+    if args.sources_per_subquestion is not None and args.sources_per_subquestion < 1:
+        parser.error("--sources-per-subquestion must be at least 1.")
 
     pipeline = FactForgePipeline.from_config(
         model_name=args.model,
@@ -236,26 +278,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         similarity_threshold=args.similarity_threshold,
     )
 
+    if args.query is not None:
+        if not args.query.strip():
+            parser.error("--query cannot be empty.")
+        orchestrated = pipeline.run_from_query(
+            args.query,
+            sources_per_sub_question=args.sources_per_subquestion,
+            max_retries=args.max_retries,
+            synthesize=not args.no_synthesis,
+            use_mock=args.mock,
+        )
+        return _emit_orchestrated_output(orchestrated, args)
+
+    input_path = args.input if args.input is not None else DEFAULT_INPUT
+
     if args.orchestrate:
         orchestrated = pipeline.run_orchestrated(
-            args.input,
+            input_path,
             max_retries=args.max_retries,
             synthesize=not args.no_synthesis,
         )
-        payload = orchestrated.model_dump(mode="json")
+        return _emit_orchestrated_output(orchestrated, args)
 
-        if args.output is not None:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-        if args.print_json:
-            print(json.dumps(payload, indent=2))
-        else:
-            print_orchestrated_summary(orchestrated)
-
-        return 0 if orchestrated.status == "completed" else 1
-
-    report = pipeline.run(args.input)
+    report = pipeline.run(input_path)
 
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)

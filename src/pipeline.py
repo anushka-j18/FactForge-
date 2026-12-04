@@ -5,6 +5,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import httpx
 import torch
 
 from src.data.data_validator import ResearchDataValidator
@@ -17,10 +18,15 @@ from src.orchestration import (
     NullResearchProvider,
     OrchestrationRunResult,
     ReportSynthesizer,
+    ResearchAgentProvider,
     ResearchProvider,
     RetryRouter,
     TransitionLogger,
 )
+from src.research_agent.agent import ResearchAgent
+from src.research_agent.llm.mock_llm import MockLLMClient
+from src.research_agent.mock_searcher import OfflineFixtureSearcher
+from src.research_agent.search_engine import DuckDuckGoSearcher
 from src.verification.claim_verifier import ClaimVerifier
 
 
@@ -364,3 +370,190 @@ class FactForgePipeline:
             synthesize=synthesize,
             reference_date=reference_date,
         )
+
+    def run_from_query(
+        self,
+        query: str,
+        *,
+        research_agent: Optional[ResearchAgent] = None,
+        sources_per_sub_question: Optional[int] = None,
+        max_retries: int = 2,
+        synthesize: bool = True,
+        reference_date: Optional[date | datetime] = None,
+        use_mock: bool = False,
+    ) -> OrchestrationRunResult:
+        """
+        Execute the full end-to-end runtime path from a natural-language user query:
+        ResearchAgent -> ResearchDataLoader/Validator -> ClaimVerifier ->
+        FactForgeOrchestrator (with ResearchAgentProvider retries) -> Synthesis.
+        """
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Query cannot be empty.")
+        if not isinstance(max_retries, int) or max_retries < 0 or max_retries > 2:
+            raise ValueError("max_retries must be an integer between 0 and 2.")
+
+        clean_query = query.strip()
+
+        if use_mock:
+            self.verifier.qwen = MockQwenModel()
+            self.mode = "mock"
+
+        is_mock_verification = self.mode == "mock" or isinstance(
+            self.verifier.qwen, MockQwenModel
+        )
+        if research_agent is not None:
+            agent = research_agent
+        elif use_mock or is_mock_verification:
+            agent = ResearchAgent(
+                llm_client=MockLLMClient(),
+                searcher=OfflineFixtureSearcher(),
+            )
+        else:
+            agent = ResearchAgent()
+
+        is_mock_research = (
+            isinstance(agent.llm, MockLLMClient)
+            or type(agent.llm).__name__ == "MockLLMClient"
+        )
+        is_mock_search = isinstance(agent.searcher, OfflineFixtureSearcher)
+        research_mode_label = (
+            "mock (MockLLMClient)"
+            if is_mock_research
+            else f"live ({type(agent.llm).__name__})"
+        )
+        if is_mock_search:
+            search_mode_label = "offline_fixture (OfflineFixtureSearcher)"
+        elif type(agent.searcher) is DuckDuckGoSearcher:
+            search_mode_label = "live (DuckDuckGoSearcher)"
+        else:
+            search_mode_label = f"custom ({type(agent.searcher).__name__})"
+        verification_mode_label = "mock" if is_mock_verification else self.mode
+        combined_mode = (
+            self.mode
+            if is_mock_research == is_mock_verification
+            else f"{verification_mode_label} | research:{research_mode_label}"
+        )
+
+        try:
+            research_output = agent.run(
+                clean_query,
+                sources_per_sub_question=sources_per_sub_question,
+            )
+        except (httpx.HTTPError, OSError, TimeoutError, ConnectionError, RuntimeError) as exc:
+            err_msg = f"Research retrieval failed ({type(exc).__name__}): {exc}"
+            return OrchestrationRunResult(
+                status="validation_failed",
+                mode=combined_mode,
+                original_query=clean_query,
+                validation={
+                    "is_valid": False,
+                    "errors": [err_msg],
+                    "warnings": [],
+                    "summary": {
+                        "total_sources": 0,
+                        "total_claims": 0,
+                        "total_sub_questions": 0,
+                        "total_errors": 1,
+                        "total_warnings": 0,
+                    },
+                },
+                total_sources=0,
+                independent_sources_count=0,
+                independent_source_ids=[],
+                claims=[],
+                transition_log=[],
+                unresolved_retry_queue=[],
+                synthesized_report=None,
+                summary={
+                    "total_claims": 0,
+                    "supported": 0,
+                    "partially_supported": 0,
+                    "contradicted": 0,
+                    "unsupported": 0,
+                    "failed": 0,
+                    "resolved_on_retry": 0,
+                    "retry_exhausted": 0,
+                    "total_dispatched_retries": 0,
+                    "unresolved_retry_count": 0,
+                    "transition_count": 0,
+                    "empty_retrieval": True,
+                    "verification_succeeded": False,
+                    "research_error": err_msg,
+                    "research_mode": research_mode_label,
+                    "search_mode": search_mode_label,
+                    "verification_mode": verification_mode_label,
+                    "is_mock_research": is_mock_research,
+                    "is_mock_search": is_mock_search,
+                    "is_mock_verification": is_mock_verification,
+                },
+            )
+
+        provider = ResearchAgentProvider(research_agent=agent)
+        result = self.run_orchestrated(
+            research_output,
+            research_provider=provider,
+            max_retries=max_retries,
+            synthesize=synthesize,
+            reference_date=reference_date,
+        )
+
+        result.mode = combined_mode
+        result.summary["research_mode"] = research_mode_label
+        result.summary["search_mode"] = search_mode_label
+        result.summary["verification_mode"] = verification_mode_label
+        result.summary["is_mock_research"] = is_mock_research
+        result.summary["is_mock_search"] = is_mock_search
+        result.summary["is_mock_verification"] = is_mock_verification
+
+        empty_retrieval = (
+            len(research_output.sources) == 0
+            or len(research_output.extracted_claims) == 0
+        )
+        if empty_retrieval:
+            empty_msg = (
+                "Empty research retrieval: ResearchAgent returned "
+                f"{len(research_output.sources)} source(s) and "
+                f"{len(research_output.extracted_claims)} extracted claim(s); "
+                "verification could not succeed."
+            )
+            result.status = "validation_failed"
+            result.validation["is_valid"] = False
+            errors = list(result.validation.get("errors", []))
+            warnings = list(result.validation.get("warnings", []))
+            if empty_msg not in errors:
+                errors.append(empty_msg)
+            if empty_msg not in warnings:
+                warnings.append(empty_msg)
+            result.validation["errors"] = errors
+            result.validation["warnings"] = warnings
+            val_summary = dict(result.validation.get("summary", {}))
+            val_summary["total_errors"] = len(errors)
+            val_summary["total_warnings"] = len(warnings)
+            result.validation["summary"] = val_summary
+            result.summary["empty_retrieval"] = True
+            result.summary["verification_succeeded"] = False
+
+            if result.synthesized_report is not None:
+                result.synthesized_report.executive_summary = (
+                    f"Verification incomplete for '{clean_query}': "
+                    "ResearchAgent returned no usable sources or claims."
+                )
+                if empty_msg not in result.synthesized_report.limitations:
+                    result.synthesized_report.limitations.append(empty_msg)
+        else:
+            result.summary["empty_retrieval"] = False
+            result.summary["verification_succeeded"] = result.status == "completed"
+
+        if (
+            is_mock_research
+            and result.synthesized_report is not None
+            and not is_mock_verification
+        ):
+            mock_note = (
+                "ResearchAgent executed in mock mode (MockLLMClient); "
+                "decomposition and claim extraction did not use a live LLM."
+            )
+            if mock_note not in result.synthesized_report.limitations:
+                result.synthesized_report.limitations.append(mock_note)
+
+        return result
