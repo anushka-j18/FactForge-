@@ -122,16 +122,36 @@ class FactForgeOrchestrator:
         claim_results: List[OrchestratedClaimResult],
         status_counts: Dict[str, int],
         retry_exhausted_count: int,
+        sub_questions: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Compute execution vs. claim-resolution status flags for OrchestrationRunResult.summary."""
         has_claims = len(claim_results) > 0
         all_claims_terminal = has_claims and all(
             c.final_state in ClaimStateMachine.TERMINAL_STATES for c in claim_results
         )
+        claims_with_evaluation_errors = sum(
+            1 for c in claim_results if len(c.evaluation_errors) > 0
+        )
+        total_evaluation_errors = sum(
+            len(c.evaluation_errors) for c in claim_results
+        )
+
+        claim_sub_q_ids = {c.sub_question_id for c in claim_results}
+        declared_sub_q_ids = [
+            str(sq.get("sub_question_id", "")).strip()
+            for sq in (sub_questions or [])
+            if isinstance(sq, dict) and str(sq.get("sub_question_id", "")).strip()
+        ]
+        unanswered_sub_questions = sum(
+            1 for sq_id in declared_sub_q_ids if sq_id not in claim_sub_q_ids
+        )
+
         all_claims_resolved = (
             pipeline_completed
             and has_claims
             and retry_exhausted_count == 0
+            and claims_with_evaluation_errors == 0
+            and unanswered_sub_questions == 0
             and all(
                 c.effective_status in ("supported", "partially_supported")
                 for c in claim_results
@@ -153,6 +173,9 @@ class FactForgeOrchestrator:
             "all_claims_resolved": all_claims_resolved,
             "has_unresolved_contradictions": has_unresolved_contradictions,
             "has_exhausted_retries": has_exhausted_retries,
+            "claims_with_evaluation_errors": claims_with_evaluation_errors,
+            "total_evaluation_errors": total_evaluation_errors,
+            "unanswered_sub_questions": unanswered_sub_questions,
             "resolution_status": resolution_status,
             "verification_succeeded": all_claims_resolved,
         }
@@ -205,6 +228,9 @@ class FactForgeOrchestrator:
                 else 0
             )
             total_claims = len(raw_claims) if isinstance(raw_claims, list) else 0
+            raw_sub_questions = (
+                data.get("sub_questions", []) if isinstance(data, dict) else []
+            )
             transitions = self._collect_transitions()
             return OrchestrationRunResult(
                 status="validation_failed",
@@ -235,6 +261,11 @@ class FactForgeOrchestrator:
                         claim_results=[],
                         status_counts={},
                         retry_exhausted_count=0,
+                        sub_questions=(
+                            raw_sub_questions
+                            if isinstance(raw_sub_questions, list)
+                            else []
+                        ),
                     ),
                 },
             )
@@ -588,6 +619,7 @@ class FactForgeOrchestrator:
                     claim_results=claim_results,
                     status_counts=status_counts,
                     retry_exhausted_count=retry_exhausted_count,
+                    sub_questions=sub_questions,
                 ),
             },
         )

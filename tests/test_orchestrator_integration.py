@@ -563,3 +563,137 @@ def test_cli_mock_orchestrate_json_and_flags(tmp_path, capsys):
     # Reject invalid --max-retries
     with pytest.raises(SystemExit):
         cli_main(["--mock", "--orchestrate", "--max-retries", "3"])
+
+
+def test_terminal_supported_claim_with_evaluation_error_blocks_resolution():
+    data = _build_base_dataset()
+    data["extracted_claims"] = [data["extracted_claims"][0]]  # CLM-SUP in SUB-1
+    data["sub_questions"] = [data["sub_questions"][0]]
+
+    verifier = DeterministicFakeVerifier(
+        {
+            ("CLM-SUP", "SRC-1"): "support",
+            ("CLM-SUP", "SRC-2"): "support",
+            ("CLM-SUP", "SRC-3"): ValueError("Qwen did not return valid JSON"),
+        }
+    )
+    orch = _make_orchestrator(verifier, max_retries=2)
+    result = orch.run(data, reference_date=REF_DATE)
+
+    assert result.status == "completed"
+    assert result.claims[0].final_state == ClaimLifecycleState.VERIFIED_SUPPORTED
+    assert result.summary["pipeline_completed"] is True
+    assert result.summary["all_claims_terminal"] is True
+    assert result.summary["all_claims_resolved"] is False
+    assert result.summary["claims_with_evaluation_errors"] == 1
+    assert result.summary["total_evaluation_errors"] == 1
+    assert result.summary["unanswered_sub_questions"] == 0
+    assert result.summary["resolution_status"] == "completed_with_unresolved"
+    assert result.summary["verification_succeeded"] is False
+
+
+def test_majority_failed_evaluations_with_single_support_is_not_verified_succeeded():
+    # Regression matching live_test_run2 CLM-009/CLM-011: 5 failed evaluations + 1 support
+    data = _build_base_dataset()
+    data["extracted_claims"] = [data["extracted_claims"][0]]
+    data["sub_questions"] = [data["sub_questions"][0]]
+    data["sources"].extend(
+        [
+            {
+                "source_id": "SRC-5",
+                "url": "https://acm.org/db-5",
+                "domain": "acm.org",
+                "title": "ACM 5",
+                "raw_text": "PostgreSQL storage page internals and WAL tuning details.",
+                "published_date": "2026-06-01",
+            },
+            {
+                "source_id": "SRC-6",
+                "url": "https://ieee.org/db-6",
+                "domain": "ieee.org",
+                "title": "IEEE 6",
+                "raw_text": "Distributed transaction coordinator benchmark methodology.",
+                "published_date": "2026-06-01",
+            },
+        ]
+    )
+
+    verifier = DeterministicFakeVerifier(
+        {
+            ("CLM-SUP", "SRC-1"): "support",
+            ("CLM-SUP", "SRC-2"): ValueError("Qwen did not return valid JSON"),
+            ("CLM-SUP", "SRC-3"): ValueError("Qwen returned a quotation not found in source evidence."),
+            ("CLM-SUP", "SRC-4"): ValueError("Qwen did not return valid JSON"),
+            ("CLM-SUP", "SRC-5"): ValueError("Qwen returned a quotation not found in source evidence."),
+            ("CLM-SUP", "SRC-6"): ValueError("Qwen did not return valid JSON"),
+        }
+    )
+    orch = _make_orchestrator(verifier, max_retries=2)
+    result = orch.run(data, reference_date=REF_DATE)
+
+    assert result.status == "completed"
+    assert result.claims[0].effective_status == "partially_supported"
+    assert result.claims[0].final_state == ClaimLifecycleState.VERIFIED_PARTIAL
+    assert result.summary["pipeline_completed"] is True
+    assert result.summary["all_claims_terminal"] is True
+    assert result.summary["all_claims_resolved"] is False
+    assert result.summary["claims_with_evaluation_errors"] == 1
+    assert result.summary["total_evaluation_errors"] == 5
+    assert result.summary["resolution_status"] == "completed_with_unresolved"
+    assert result.summary["verification_succeeded"] is False
+
+
+def test_unanswered_sub_question_blocks_full_resolution_with_and_without_synthesis():
+    data = _build_base_dataset()
+    # Keep SUB-1 (covered by CLM-SUP) and SUB-2 (0 claims), omit SUB-2's claim
+    data["extracted_claims"] = [data["extracted_claims"][0]]
+    data["sub_questions"] = [data["sub_questions"][0], data["sub_questions"][1]]
+
+    for synthesize_flag in (True, False):
+        verifier = DeterministicFakeVerifier(
+            {
+                ("CLM-SUP", "SRC-1"): "support",
+                ("CLM-SUP", "SRC-2"): "support",
+            }
+        )
+        orch = _make_orchestrator(verifier, max_retries=0)
+        result = orch.run(data, synthesize=synthesize_flag, reference_date=REF_DATE)
+
+        assert result.status == "completed"
+        assert result.summary["pipeline_completed"] is True
+        assert result.summary["all_claims_terminal"] is True
+        assert result.summary["all_claims_resolved"] is False
+        assert result.summary["claims_with_evaluation_errors"] == 0
+        assert result.summary["total_evaluation_errors"] == 0
+        assert result.summary["unanswered_sub_questions"] == 1
+        assert result.summary["resolution_status"] == "completed_with_unresolved"
+        assert result.summary["verification_succeeded"] is False
+        if synthesize_flag:
+            assert result.synthesized_report is not None
+            assert result.synthesized_report.sub_question_reports[1].overall_status == "no_claims"
+
+
+def test_clean_supported_claims_and_full_subquestion_coverage_resolves():
+    data = _build_base_dataset()
+    data["extracted_claims"] = [data["extracted_claims"][0]]
+    data["sub_questions"] = [data["sub_questions"][0]]
+
+    verifier = DeterministicFakeVerifier(
+        {
+            ("CLM-SUP", "SRC-1"): "support",
+            ("CLM-SUP", "SRC-2"): "support",
+        }
+    )
+    orch = _make_orchestrator(verifier, max_retries=0)
+    result = orch.run(data, reference_date=REF_DATE)
+
+    assert result.status == "completed"
+    assert result.summary["pipeline_completed"] is True
+    assert result.summary["all_claims_terminal"] is True
+    assert result.summary["all_claims_resolved"] is True
+    assert result.summary["claims_with_evaluation_errors"] == 0
+    assert result.summary["total_evaluation_errors"] == 0
+    assert result.summary["unanswered_sub_questions"] == 0
+    assert result.summary["resolution_status"] == "resolved"
+    assert result.summary["verification_succeeded"] is True
+
