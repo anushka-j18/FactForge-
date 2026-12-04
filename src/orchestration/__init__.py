@@ -1,5 +1,6 @@
 from .confidence import ConfidenceScorer
 from .orchestrator import FactForgeOrchestrator
+from .research_agent_adapter import ResearchAgentProvider
 from .research_provider import (
     NullResearchProvider,
     ResearchProvider,
@@ -45,6 +46,7 @@ __all__ = [
     "OrchestratedClaimResult",
     "OrchestrationRunResult",
     "ReportSynthesizer",
+    "ResearchAgentProvider",
     "ResearchProvider",
     "ResearchProviderInput",
     "ResearchProviderOutput",
