@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -9,6 +10,17 @@ import torch
 from src.data.data_validator import ResearchDataValidator
 from src.data.research_loader import ResearchDataLoader
 from src.models.qwen_model import QwenModel
+from src.orchestration import (
+    ClaimStateMachine,
+    ConfidenceScorer,
+    FactForgeOrchestrator,
+    NullResearchProvider,
+    OrchestrationRunResult,
+    ReportSynthesizer,
+    ResearchProvider,
+    RetryRouter,
+    TransitionLogger,
+)
 from src.verification.claim_verifier import ClaimVerifier
 
 
@@ -295,3 +307,60 @@ class FactForgePipeline:
                 "retry_queue_count": len(retry_queue),
             },
         }
+
+    def run_orchestrated(
+        self,
+        research_input: str | Path | Dict[str, Any],
+        *,
+        research_provider: Optional[ResearchProvider] = None,
+        max_retries: int = 2,
+        synthesize: bool = True,
+        reference_date: Optional[date | datetime] = None,
+    ) -> OrchestrationRunResult:
+        """
+        Execute the full Track 3 orchestrated pipeline (state machine, bounded
+        retries, multi-parameter confidence scoring, and grounded synthesis)
+        while leaving `run()` backward-compatible.
+        """
+        if not isinstance(max_retries, int) or max_retries < 0 or max_retries > 2:
+            raise ValueError("max_retries must be an integer between 0 and 2.")
+
+        provider = (
+            research_provider if research_provider is not None else NullResearchProvider()
+        )
+        logger = TransitionLogger()
+        state_machine = ClaimStateMachine(logger=logger, max_retries=max_retries)
+        retry_router = RetryRouter(
+            research_provider=provider,
+            claim_verifier=self.verifier,
+            data_validator=self.validator,
+            state_machine=state_machine,
+            transition_logger=logger,
+            similarity_threshold=self.similarity_threshold,
+            max_retries=max_retries,
+        )
+        confidence_scorer = ConfidenceScorer()
+        use_mock = self.mode == "mock" or isinstance(self.verifier.qwen, MockQwenModel)
+        synthesizer = ReportSynthesizer(
+            qwen_model=None if use_mock else self.verifier.qwen,
+            use_mock=use_mock,
+        )
+
+        orchestrator = FactForgeOrchestrator(
+            data_loader=self.loader,
+            data_validator=self.validator,
+            claim_verifier=self.verifier,
+            state_machine=state_machine,
+            transition_logger=logger,
+            retry_router=retry_router,
+            confidence_scorer=confidence_scorer,
+            report_synthesizer=synthesizer,
+            research_provider=provider,
+            similarity_threshold=self.similarity_threshold,
+            mode=self.mode,
+        )
+        return orchestrator.run(
+            research_input,
+            synthesize=synthesize,
+            reference_date=reference_date,
+        )

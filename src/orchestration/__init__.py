@@ -1,4 +1,5 @@
 from .confidence import ConfidenceScorer
+from .orchestrator import FactForgeOrchestrator
 from .research_provider import (
     NullResearchProvider,
     ResearchProvider,
@@ -38,6 +39,7 @@ __all__ = [
     "ConfidenceScore",
     "ConfidenceScorer",
     "ExhaustionReason",
+    "FactForgeOrchestrator",
     "InvalidStateTransitionError",
     "NullResearchProvider",
     "OrchestratedClaimResult",
