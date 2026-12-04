@@ -17,8 +17,14 @@ dependencies = [
     "requests>=2.31.0",
     "beautifulsoup4>=4.12.0",
     "trafilatura>=1.6.0",
-    "pymupdf>=1.23.0"
+    "pymupdf>=1.23.0",
+    "httpx>=0.25.0",
+    "ddgs>=9.0.0"
 ]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
 
 [tool.pytest.ini_options]
 minversion = "6.0"

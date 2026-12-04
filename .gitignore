@@ -1,5 +1,7 @@
 .venv/
+**/.venv/
 venv/
+**/venv/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -9,3 +11,10 @@ report.json
 *.egg-info/
 dist/
 build/
+*.gguf
+*.bin
+*.safetensors
+.env
+.env.*
+*.pem
+*.key
