@@ -83,7 +83,7 @@ class MockLLMClient(BaseLLMClient):
         for sentence in informative_sentences[:3]:
             claims.append({
                 "claim": f"{sentence.rstrip('.')}.",
-                "quote": sentence[:min(len(sentence), 80)]
+                "quote": sentence[:min(len(sentence), 240)]
             })
 
         if not claims:

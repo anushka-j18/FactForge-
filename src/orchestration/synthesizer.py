@@ -28,16 +28,14 @@ SYNTHESIS_SYSTEM_PROMPT = """You are FactForge's evidence-grounded report synthe
 Your task is to summarize ONLY the verified claims, confidence scores, sub-questions, and source citations supplied to you.
 
 STRICT RULES:
-1. Closed-world IDs ONLY: Do NOT invent claim IDs (CLM-*), source IDs (SRC-*), sub-question IDs (SUB-*), or URLs. Every ID you output must come verbatim from the supplied allowed lists.
-2. Include EVERY supplied sub_question_id in `sub_question_reports` exactly once, in order, and NEVER add extra sub-question IDs.
-3. For any sub-question whose `overall_status` is `no_claims`, state explicitly that no verified claims were extracted for it and return empty source lists `[]`.
+1. Closed-world IDs ONLY: Do NOT invent claim IDs (CLM-*), source IDs (SRC-*), sub-question IDs (SUB-*), or URLs. Every ID you mention must come verbatim from the supplied allowed lists.
+2. Include EVERY supplied sub_question_id as a key in `sub_question_summaries` exactly once and NEVER add extra sub-question IDs.
+3. For any sub-question whose `overall_status` is `no_claims`, state explicitly in its summary that no verified claims were extracted for it.
 4. Do NOT change verification statuses or upgrade unsupported, contradicted, or failed claims into supported claims.
-5. Keep supporting citations and contradicting citations clearly distinct. Only mention contradictions or conflicting sources when contradicted_claims_count > 0.
+5. Only mention contradictions or conflicting sources when contradicted > 0.
 6. Do NOT cite unrelated or unavailable source IDs.
-7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations. Only describe verdict categories (supported, partially_supported, contradicted, unsupported, failed) that actually appear in the supplied verdict counts.
-8. When contradicted == 0 (in status_counts), set `unresolved_conflicts` strictly to `[]` and do NOT claim any conflicting or contradictory sources exist.
-9. Treat confidence scores as structured evidence heuristics, not factual truth probabilities.
-10. Return ONLY a valid JSON object matching the requested schema.
+7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations. Only describe verdict categories (supported, partially_supported, contradicted, unsupported, failed) with count > 0.
+8. Return ONLY a valid JSON object matching the requested narrative schema (supporting citations, conflicts, and limitations will be assembled deterministically).
 """
 
 
@@ -476,28 +474,39 @@ class ReportSynthesizer:
         has_conflicts = context["status_counts"].get("contradicted", 0) > 0 or bool(context["conflicts"])
         has_unanswered = bool(context["unanswered_sq_ids"])
         claim_count = len(claims)
-        conflicts_instruction = (
-            '["Descriptions of contradicted/conflicted claims referencing valid claim/source IDs"]'
-            if has_conflicts
-            else "[]"
-        )
-        sq_summary_instruction = (
-            "Grounded summary using ONLY claims and sources assigned to this sub-question "
-            "(for sub-questions with overall_status='no_claims', state that no verified claims exist)."
-            if has_unanswered
-            else "Grounded summary using ONLY claims and sources assigned to this sub-question."
-        )
         claims_presence_rule = (
             f"IMPORTANT: {claim_count} verified claim(s) ARE present in VERIFIED CLAIMS above; "
             "do NOT state that no verified claims exist or are available.\n"
             if claim_count > 0
             else ""
         )
-        limitations_instruction = (
-            '["Explicit limitations, evaluation errors, or fallback metadata notes matching actual issues present; '
-            'do NOT say no verified claims are available and do NOT mention contradictions unless contradicted > 0"]'
-            if claim_count > 0
-            else '["Explicit limitations, unanswered sub-questions, and fallback metadata notes"]'
+        no_claims_rule = (
+            "For any sub-question with overall_status='no_claims', state that no verified claims exist.\n"
+            if has_unanswered
+            else ""
+        )
+        conflict_rule = (
+            "Mention the unresolved contradiction(s) accurately.\n"
+            if has_conflicts
+            else "Since contradicted == 0, do NOT mention contradictions or conflicting sources.\n"
+        )
+        narrative_subq_schema = {
+            sq_id: (
+                f"State explicitly that no verified claims were extracted for {sq_id}."
+                if context["subq_meta"][sq_id]["overall_status"] == "no_claims"
+                else f"Concise 1-2 sentence grounded summary for {sq_id} using ONLY its claims/sources."
+            )
+            for sq_id in allowed_subq_ids
+        }
+        schema_example = json.dumps(
+            {
+                "executive_summary": (
+                    "Concise 2-4 sentence summary accurately stating the verified findings, "
+                    "non-zero verdict counts, heuristic confidence score, and limitations."
+                ),
+                "sub_question_summaries": narrative_subq_schema,
+            },
+            indent=2,
         )
 
         return (
@@ -513,23 +522,11 @@ class ReportSynthesizer:
             f"VERIFIED CLAIMS:\n{json.dumps(payload_claims, indent=2)}\n\n"
             f"VALID CITABLE SOURCES:\n{json.dumps(payload_sources, indent=2)}\n\n"
             f"{claims_presence_rule}"
-            "Return ONLY valid JSON with this exact structure (using ONLY IDs from the ALLOWED lists above; "
-            "ONLY mention verdict classes whose count > 0 in status_counts; set unresolved_conflicts to [] when contradicted == 0):\n"
-            "{\n"
-            '  "executive_summary": "Grounded summary accurately reflecting the verified findings, actual non-zero verdict counts, confidence score, and real limitations.",\n'
-            '  "sub_question_reports": [\n'
-            "    {\n"
-            f'      "sub_question_id": "{example_sq_id}",\n'
-            f'      "summary": "{sq_summary_instruction}",\n'
-            f'      "supporting_source_ids": [{json.dumps(example_src_id) if allowed_source_ids else ""}],\n'
-            '      "contradicting_source_ids": [],\n'
-            f'      "cited_source_ids": [{json.dumps(example_src_id) if allowed_source_ids else ""}]\n'
-            "    }\n"
-            "  ],\n"
-            f'  "unresolved_conflicts": {conflicts_instruction},\n'
-            f'  "cited_source_ids": {json.dumps(allowed_source_ids)},\n'
-            f'  "limitations": {limitations_instruction}\n'
-            "}"
+            f"{no_claims_rule}"
+            f"{conflict_rule}"
+            "Return ONLY a valid JSON object matching this concise narrative schema "
+            "(all citations, claim verdicts, and limitations will be assembled deterministically):\n"
+            f"{schema_example}"
         )
 
     @classmethod
@@ -700,6 +697,77 @@ class ReportSynthesizer:
             valid_subq_ids=valid_subq_set,
         )
 
+        subq_meta = context["subq_meta"]
+        has_legacy_reports = "sub_question_reports" in raw_json
+        has_narrative_map = "sub_question_summaries" in raw_json
+
+        if not has_legacy_reports and has_narrative_map:
+            raw_sq_map = raw_json.get("sub_question_summaries")
+            if not isinstance(raw_sq_map, dict):
+                raise CitationGroundingError("'sub_question_summaries' must be an object mapping sub_question_id -> summary.")
+            extra_sqs = set(raw_sq_map.keys()) - set(subq_meta.keys())
+            if extra_sqs:
+                raise CitationGroundingError(
+                    f"Synthesized report referenced unknown sub_question_id(s): {sorted(extra_sqs)}."
+                )
+            missing_sqs = set(subq_meta.keys()) - set(raw_sq_map.keys())
+            if missing_sqs:
+                raise CitationGroundingError(
+                    f"Synthesized report missing sub_question_id(s): {sorted(missing_sqs)}."
+                )
+
+            built_sub_reports: List[SubQuestionReport] = []
+            for sq_id in context["subq_order"]:
+                meta = subq_meta[sq_id]
+                summary = raw_sq_map.get(sq_id)
+                if not isinstance(summary, str) or not summary.strip():
+                    raise CitationGroundingError(
+                        f"Sub-question '{sq_id}' missing non-empty summary."
+                    )
+                self._validate_text_id_references(
+                    summary,
+                    location=f"Sub-question '{sq_id}' summary",
+                    valid_source_ids=set(meta["valid_cited_ids"]),
+                    valid_claim_ids=set(meta["claim_ids"]),
+                    valid_subq_ids=valid_subq_set,
+                )
+                built_sub_reports.append(
+                    SubQuestionReport(
+                        sub_question_id=sq_id,
+                        question_text=meta["question_text"],
+                        claim_ids=meta["claim_ids"],
+                        summary=summary.strip(),
+                        overall_status=meta["overall_status"],
+                        average_confidence=meta["average_confidence"],
+                        cited_source_ids=list(meta["valid_cited_ids"]),
+                    )
+                )
+
+            merged_conflicts = list(context["conflicts"])
+            merged_limits = list(context["limitations"])
+            final_top_citations = list(context["all_valid_citations"])
+            self._validate_semantic_consistency(
+                exec_summary=exec_summary.strip(),
+                built_sub_reports=built_sub_reports,
+                qwen_conflicts=merged_conflicts,
+                qwen_limits=merged_limits,
+                context=context,
+            )
+            return self._finalize_report(
+                original_query=original_query,
+                executive_summary=exec_summary.strip(),
+                sub_reports=built_sub_reports,
+                unresolved_conflicts=merged_conflicts,
+                cited_source_ids=final_top_citations,
+                limitations=merged_limits,
+                claims=claims,
+                source_map=source_map,
+                context=context,
+                overall_conf=overall_conf,
+                overall_label=overall_label,
+                synthesis_mode="qwen",
+            )
+
         raw_top_citations = raw_json.get("cited_source_ids", [])
         if not isinstance(raw_top_citations, list) or not all(
             isinstance(x, str) for x in raw_top_citations
@@ -714,8 +782,6 @@ class ReportSynthesizer:
         raw_sq_list = raw_json.get("sub_question_reports")
         if not isinstance(raw_sq_list, list):
             raise CitationGroundingError("'sub_question_reports' must be a list.")
-
-        subq_meta = context["subq_meta"]
         seen_sq_ids: Set[str] = set()
         qwen_sq_by_id: Dict[str, Dict[str, Any]] = {}
         for item in raw_sq_list:

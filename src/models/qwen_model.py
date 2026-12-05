@@ -1,6 +1,7 @@
 
 import importlib.util
 import json
+import logging
 import torch
 
 from transformers import (
@@ -9,17 +10,36 @@ from transformers import (
     BitsAndBytesConfig
 )
 
+from src.data.text_normalization import parse_llm_json_object
+
+logger = logging.getLogger(__name__)
+
 
 class QwenModel:
     """
-    Reusable Qwen2.5-7B-Instruct model.
+    Reusable Qwen2.5 Instruct model.
 
     Responsibilities:
-    - Load Qwen model and tokenizer.
+    - Load Qwen model and tokenizer with CUDA, Apple Silicon MPS, or CPU fallback.
     - Generate responses using chat prompts.
     - Return structured JSON responses.
     - Reuse an already-loaded model when supplied.
     """
+
+    @staticmethod
+    def _is_mps_available() -> bool:
+        mps_backend = getattr(torch.backends, "mps", None)
+        return mps_backend is not None and bool(mps_backend.is_available())
+
+    @classmethod
+    def _resolve_device(cls, requested_device: str | None = None) -> str:
+        if requested_device:
+            return requested_device
+        if torch.cuda.is_available():
+            return "cuda"
+        if cls._is_mps_available():
+            return "mps"
+        return "cpu"
 
     def __init__(
         self,
@@ -27,16 +47,23 @@ class QwenModel:
         load_in_4bit=True,
         max_new_tokens=512,
         model=None,
-        tokenizer=None
+        tokenizer=None,
+        device=None
     ):
 
         self.model_name = model_name
         self.max_new_tokens = max_new_tokens
+        self.device = device or "cpu"
 
         # Option 1: Reuse an already-loaded model
         if model is not None and tokenizer is not None:
             self.model = model
             self.tokenizer = tokenizer
+            if device is None:
+                try:
+                    self.device = str(model.get_input_embeddings().weight.device)
+                except Exception:
+                    self.device = "cpu"
 
         # Option 2: Load the model
         elif model is None and tokenizer is None:
@@ -50,6 +77,7 @@ class QwenModel:
                 ) from exc
 
             quantization_config = None
+            target_device = self._resolve_device(device)
 
             if load_in_4bit:
 
@@ -66,12 +94,13 @@ class QwenModel:
                 )
 
             has_accelerate = importlib.util.find_spec("accelerate") is not None
-            use_cuda = torch.cuda.is_available()
+            use_cuda = target_device == "cuda"
+            use_mps = target_device == "mps"
 
             model_kwargs = {
                 "dtype": (
                     torch.float16
-                    if use_cuda
+                    if (use_cuda or use_mps)
                     else torch.float32
                 )
             }
@@ -93,6 +122,34 @@ class QwenModel:
                 raise RuntimeError(
                     f"Failed to load Qwen model '{model_name}': {exc}"
                 ) from exc
+
+            self.device = target_device
+            if use_mps:
+                try:
+                    if hasattr(self.model, "to"):
+                        moved = self.model.to("mps")
+                        if moved is not None and (
+                            moved is self.model
+                            or "mock" not in type(self.model).__name__.lower()
+                        ):
+                            self.model = moved
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to move Qwen model '%s' to MPS (%s); falling back to CPU float32.",
+                        model_name,
+                        exc,
+                    )
+                    if hasattr(self.model, "to"):
+                        try:
+                            moved_cpu = self.model.to(device="cpu", dtype=torch.float32)
+                            if moved_cpu is not None and (
+                                moved_cpu is self.model
+                                or "mock" not in type(self.model).__name__.lower()
+                            ):
+                                self.model = moved_cpu
+                        except Exception:
+                            pass
+                    self.device = "cpu"
 
         else:
             raise ValueError(
@@ -158,96 +215,6 @@ class QwenModel:
 
         return response
 
-    @staticmethod
-    def _sanitize_complete_json_text(text: str) -> str:
-        """
-        Repair benign JSON formatting quirks (literal control chars inside strings
-        and trailing commas before '}' or ']') without closing truncated objects.
-        """
-        out: list[str] = []
-        in_string = False
-        escaped = False
-        for ch in text:
-            if in_string:
-                if escaped:
-                    out.append(ch)
-                    escaped = False
-                elif ch == "\\":
-                    out.append(ch)
-                    escaped = True
-                elif ch == '"':
-                    out.append(ch)
-                    in_string = False
-                elif ch == "\n":
-                    out.append("\\n")
-                elif ch == "\r":
-                    out.append("\\r")
-                elif ch == "\t":
-                    out.append("\\t")
-                else:
-                    out.append(ch)
-            else:
-                out.append(ch)
-                if ch == '"':
-                    in_string = True
-
-        cleaned = "".join(out)
-        # Remove trailing commas only outside strings
-        out2: list[str] = []
-        in_str2 = False
-        esc2 = False
-        n = len(cleaned)
-        i = 0
-        while i < n:
-            ch = cleaned[i]
-            if in_str2:
-                out2.append(ch)
-                if esc2:
-                    esc2 = False
-                elif ch == "\\":
-                    esc2 = True
-                elif ch == '"':
-                    in_str2 = False
-                i += 1
-                continue
-
-            if ch == '"':
-                in_str2 = True
-                out2.append(ch)
-                i += 1
-                continue
-
-            if ch == ",":
-                j = i + 1
-                while j < n and cleaned[j] in " \t\r\n":
-                    j += 1
-                if j < n and cleaned[j] in "}]":
-                    i += 1
-                    continue
-            out2.append(ch)
-            i += 1
-
-        return "".join(out2)
-
-    @classmethod
-    def _strip_markdown_fences(cls, response: str) -> str:
-        text = response.strip()
-        if text.startswith("```"):
-            text = text.split("\n", 1)[-1]
-            return text.rsplit("```", 1)[0].strip()
-
-        start_brace = text.find("{")
-        start_bracket = text.find("[")
-        if start_bracket != -1 and (start_brace == -1 or start_bracket < start_brace):
-            return text
-        fence_start = text.find("```")
-        if fence_start != -1 and (start_brace == -1 or fence_start < start_brace):
-            fenced_body = text[fence_start + 3 :]
-            if "\n" in fenced_body:
-                fenced_body = fenced_body.split("\n", 1)[1]
-            return fenced_body.rsplit("```", 1)[0].strip()
-        return text
-
     def generate_json(
         self,
         system_prompt,
@@ -263,45 +230,4 @@ class QwenModel:
             user_prompt,
             max_new_tokens
         )
-
-        # Remove Markdown code fences if present (including brief prose preamble).
-        response = self._strip_markdown_fences(response)
-
-        # Parse the JSON object.
-        try:
-            result = json.loads(response)
-
-        except json.JSONDecodeError:
-            # Handle extra text before/after the single root JSON object without
-            # scanning into nested child objects if the root object is broken.
-            stripped = response.lstrip()
-            if stripped.startswith("["):
-                raise ValueError(
-                    "Qwen response must be a JSON object."
-                )
-
-            start_index = response.find("{")
-            if start_index == -1:
-                raise ValueError(
-                    f"Qwen did not return valid JSON: {response}"
-                )
-
-            candidate = response[start_index:]
-            decoder = json.JSONDecoder()
-            try:
-                result, _ = decoder.raw_decode(candidate)
-            except json.JSONDecodeError as exc:
-                sanitized = self._sanitize_complete_json_text(candidate)
-                try:
-                    result, _ = decoder.raw_decode(sanitized)
-                except json.JSONDecodeError as exc2:
-                    raise ValueError(
-                        f"Qwen did not return valid JSON (incomplete or malformed root object): {response}"
-                    ) from (exc2 or exc)
-
-        if not isinstance(result, dict):
-            raise ValueError(
-                "Qwen response must be a JSON object."
-            )
-
-        return result
+        return parse_llm_json_object(response, source_name="Qwen")

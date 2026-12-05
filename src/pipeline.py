@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import time
 from datetime import date, datetime
@@ -158,11 +159,12 @@ class FactForgePipeline:
         search_engine: str = "pre-supplied input",
     ) -> Dict[str, Any]:
         is_mock_ver = self.mode == "mock" or isinstance(self.verifier.qwen, MockQwenModel)
-        ver_model = (
-            "MockQwenModel (offline-heuristic)"
-            if is_mock_ver
-            else str(getattr(self.verifier.qwen, "model_name", self.mode))
-        )
+        if is_mock_ver:
+            ver_model = "MockQwenModel (offline-heuristic)"
+        else:
+            raw_name = str(getattr(self.verifier.qwen, "model_name", self.mode))
+            qwen_device = getattr(self.verifier.qwen, "device", None)
+            ver_model = f"{raw_name} [{qwen_device}]" if qwen_device else raw_name
         sim_model = str(
             getattr(
                 self.verifier.independence_filter,
@@ -192,13 +194,44 @@ class FactForgePipeline:
         }
 
     DEFAULT_CUDA_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+    DEFAULT_MPS_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
     DEFAULT_CPU_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+
+    @staticmethod
+    def _is_mps_available() -> bool:
+        mps_backend = getattr(torch.backends, "mps", None)
+        return mps_backend is not None and bool(mps_backend.is_available())
+
+    @staticmethod
+    def is_model_cached_locally(model_name: str) -> bool:
+        """Check local HuggingFace hub cache on disk without issuing any network call."""
+        hub_root = Path(
+            os.environ.get(
+                "HF_HUB_CACHE",
+                os.path.join(
+                    os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")),
+                    "hub",
+                ),
+            )
+        )
+        model_dir = hub_root / f"models--{model_name.replace('/', '--')}"
+        snapshots_dir = model_dir / "snapshots"
+        if not snapshots_dir.is_dir():
+            return False
+        for snap in snapshots_dir.iterdir():
+            if snap.is_dir() and (snap / "config.json").exists():
+                return True
+        return False
 
     @classmethod
     def resolve_default_model(cls, model_name: Optional[str] = None) -> str:
         if model_name:
             return model_name
-        return cls.DEFAULT_CUDA_MODEL if torch.cuda.is_available() else cls.DEFAULT_CPU_MODEL
+        if torch.cuda.is_available():
+            return cls.DEFAULT_CUDA_MODEL
+        if cls._is_mps_available() and cls.is_model_cached_locally(cls.DEFAULT_MPS_MODEL):
+            return cls.DEFAULT_MPS_MODEL
+        return cls.DEFAULT_CPU_MODEL
 
     @classmethod
     def from_config(

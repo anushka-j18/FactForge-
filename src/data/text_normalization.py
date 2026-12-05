@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import date
+import json
 import re
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 
 _MONTH_MAP: Dict[str, int] = {
@@ -348,3 +349,164 @@ def is_quote_relevant_to_claim(
         return True
 
     return False
+
+
+_CLAIM_NUMERIC_METRIC_RE = re.compile(r"\b\d+(?:\.\d+)?%|\b(?:19|20)\d{2}\b")
+
+
+def are_claim_dates_and_numbers_grounded_in_quote(claim_text: str, exact_quote: str) -> bool:
+    """
+    Verify that calendar dates, years, and percentage metrics asserted in claim_text
+    also appear (raw or canonicalized) inside exact_quote.
+    """
+    if not claim_text or not exact_quote:
+        return False
+
+    canon_claim = canonicalize_dates(claim_text)
+    canon_quote = canonicalize_dates(exact_quote)
+
+    claim_dates = set(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", canon_claim))
+    quote_dates = set(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", canon_quote))
+    if claim_dates and not claim_dates.issubset(quote_dates):
+        return False
+
+    claim_rem = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", canon_claim)
+    quote_rem = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", canon_quote)
+    # Years inside quote_dates still satisfy standalone year references in claim_text
+    quote_years_from_dates = {d[:4] for d in quote_dates}
+
+    claim_metrics = set(_CLAIM_NUMERIC_METRIC_RE.findall(claim_rem))
+    quote_metrics = set(_CLAIM_NUMERIC_METRIC_RE.findall(quote_rem)) | quote_years_from_dates
+    if claim_metrics and not claim_metrics.issubset(quote_metrics):
+        return False
+
+    return True
+
+
+def strip_markdown_fences(response: str) -> str:
+    """Extract content from a markdown code fence even after brief preamble prose."""
+    text = (response or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1]
+        return text.rsplit("```", 1)[0].strip()
+
+    start_brace = text.find("{")
+    start_bracket = text.find("[")
+    if start_bracket != -1 and (start_brace == -1 or start_bracket < start_brace):
+        return text
+    fence_start = text.find("```")
+    if fence_start != -1 and (start_brace == -1 or fence_start < start_brace):
+        fenced_body = text[fence_start + 3 :]
+        if "\n" in fenced_body:
+            fenced_body = fenced_body.split("\n", 1)[1]
+        return fenced_body.rsplit("```", 1)[0].strip()
+    return text
+
+
+def sanitize_complete_json_text(text: str) -> str:
+    """
+    Repair benign JSON formatting quirks (literal control chars inside strings
+    and trailing commas before '}' or ']') without closing truncated objects.
+    """
+    out: List[str] = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                out.append(ch)
+                escaped = False
+            elif ch == "\\":
+                out.append(ch)
+                escaped = True
+            elif ch == '"':
+                out.append(ch)
+                in_string = False
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(ch)
+        else:
+            out.append(ch)
+            if ch == '"':
+                in_string = True
+
+    cleaned = "".join(out)
+    out2: List[str] = []
+    in_str2 = False
+    esc2 = False
+    n = len(cleaned)
+    i = 0
+    while i < n:
+        ch = cleaned[i]
+        if in_str2:
+            out2.append(ch)
+            if esc2:
+                esc2 = False
+            elif ch == "\\":
+                esc2 = True
+            elif ch == '"':
+                in_str2 = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_str2 = True
+            out2.append(ch)
+            i += 1
+            continue
+
+        if ch == ",":
+            j = i + 1
+            while j < n and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < n and cleaned[j] in "}]":
+                i += 1
+                continue
+        out2.append(ch)
+        i += 1
+
+    return "".join(out2)
+
+
+def parse_llm_json_object(raw_text: str, *, source_name: str = "Qwen") -> Dict[str, Any]:
+    """
+    Parse a root JSON object from LLM text output, stripping fences/preamble and
+    sanitizing benign control chars/trailing commas without masking truncated JSON.
+    """
+    response = strip_markdown_fences(raw_text or "")
+    if not response:
+        raise ValueError(f"{source_name} did not return valid JSON: {raw_text}")
+
+    try:
+        result = json.loads(response)
+    except json.JSONDecodeError:
+        stripped = response.lstrip()
+        if stripped.startswith("["):
+            raise ValueError(f"{source_name} response must be a JSON object.")
+
+        start_index = response.find("{")
+        if start_index == -1:
+            raise ValueError(f"{source_name} did not return valid JSON: {response}")
+
+        candidate = response[start_index:]
+        decoder = json.JSONDecoder()
+        try:
+            result, _ = decoder.raw_decode(candidate)
+        except json.JSONDecodeError as exc:
+            sanitized = sanitize_complete_json_text(candidate)
+            try:
+                result, _ = decoder.raw_decode(sanitized)
+            except json.JSONDecodeError as exc2:
+                raise ValueError(
+                    f"{source_name} did not return valid JSON (incomplete or malformed root object): {response}"
+                ) from (exc2 or exc)
+
+    if not isinstance(result, dict):
+        raise ValueError(f"{source_name} response must be a JSON object.")
+
+    return result

@@ -71,7 +71,8 @@ class DuckDuckGoSearcher:
             "was", "were", "its", "with", "main", "might", "may",
             "one", "preferred", "over", "about", "between", "comes",
             "there", "any", "each", "this", "these", "into", "also",
-            "comparing"
+            "comparing", "did", "become", "became", "gotten", "could", "would",
+            "should", "when", "added", "introduced",
         }
         words = [w for w in re.findall(r'[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*', query) if w.lower() not in fluff]
         if "features" in [w.lower() for w in words] and "overview" not in [w.lower() for w in words]:
@@ -145,6 +146,10 @@ class DuckDuckGoSearcher:
             if not url:
                 continue
 
+            title = str(item.get("title", "") or "")
+            if self._is_index_or_toc_candidate(url, title):
+                continue
+
             domain = self.scraper.extract_domain(url)
             if not domain:
                 continue
@@ -167,6 +172,59 @@ class DuckDuckGoSearcher:
                 break
 
         return filtered_results
+
+    @staticmethod
+    def _is_index_or_toc_candidate(url: str, title: str = "") -> bool:
+        """Reject documentation index, table-of-contents, and site search pages."""
+        parsed = urlparse((url or "").strip())
+        path_low = parsed.path.lower().rstrip("/")
+        toc_suffixes = (
+            "/contents.html",
+            "/genindex.html",
+            "/modindex.html",
+            "/py-modindex.html",
+            "/search.html",
+            "/index-all.html",
+            "/sitemap",
+            "/sitemap.xml",
+            "/toc.html",
+            "/toc",
+        )
+        if any(path_low.endswith(suf) for suf in toc_suffixes):
+            return True
+
+        title_low = " ".join((title or "").lower().split())
+        toc_title_phrases = (
+            "documentation contents",
+            "table of contents",
+            "general index",
+            "module index",
+            "global module index",
+            "site map",
+        )
+        return any(phrase in title_low for phrase in toc_title_phrases)
+
+    @staticmethod
+    def _is_low_value_toc_content(title: str, raw_text: str) -> bool:
+        """Filter scraped pages consisting primarily of navigation/TOC headings without prose."""
+        if DuckDuckGoSearcher._is_index_or_toc_content_title(title):
+            return True
+        lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+        if len(lines) < 12:
+            return False
+        prose_lines = sum(1 for ln in lines if len(ln.split()) >= 9 and ln.endswith("."))
+        return prose_lines == 0
+
+    @staticmethod
+    def _is_index_or_toc_content_title(title: str) -> bool:
+        title_low = " ".join((title or "").lower().split())
+        return title_low in {
+            "python documentation contents",
+            "documentation contents",
+            "table of contents",
+            "general index",
+            "module index",
+        }
 
     def search_and_scrape(
         self,
@@ -207,6 +265,10 @@ class DuckDuckGoSearcher:
                 continue
 
             final_title = title or snippet_title or domain
+            if self._is_low_value_toc_content(final_title, raw_text):
+                logger.debug(f"Skipping TOC/index page content: {url} ({final_title})")
+                continue
+
             source_id = f"SRC-{idx:03d}"
 
             source = Source(

@@ -5,6 +5,7 @@ import logging
 import re
 from typing import List, Optional
 from src.data.text_normalization import (
+    are_claim_dates_and_numbers_grounded_in_quote,
     extract_meaningful_tokens,
     is_substantive_quote,
     strip_leading_navigation_lines,
@@ -23,9 +24,10 @@ STRICT EXTRACTION RULES:
 1. ATOMIC & FACTUAL: Each claim must express exactly ONE testable fact, benchmark, or technical assertion.
 2. NO HEADERS OR METADATA: Do NOT extract titles, article subtitles, author names, navigation text, or generic intros (e.g. "A practical comparison of...").
 3. SELF-CONTAINED: Every claim must be an independent sentence. Resolve all pronouns ("it", "this", "the database", "they") into explicit nouns (e.g. "PostgreSQL", "MongoDB", "Vellore Institute of Technology") so the claim can be verified in isolation.
-4. VERBATIM GROUNDING: For each claim, you MUST provide the `exact_quote` from the raw passage that directly supports it. Copy only 1-2 relevant sentences, never navigation menus, headings (like "On this page"), or entire multi-paragraph sections, and NEVER paraphrase the quote.
-5. RELEVANCE & NO FABRICATION: If the passage does not discuss the technical topic or entities in the sub-question, return an empty list `{"claims": []}`. NEVER fabricate or force a connection between unrelated text (such as theatrical/human performance or general philosophy) and the database sub-question.
-6. Output MUST be valid JSON adhering strictly to:
+4. VERBATIM GROUNDING: For each claim, you MUST provide the `exact_quote` from the raw passage that directly supports it. Copy only 1-2 relevant sentences, never navigation menus, headings (like "On this page"), or entire multi-paragraph sections, NEVER paraphrase the quote, and ensure every date, year, version, and metric asserted in `claim` appears in `quote`.
+5. FACET ALIGNMENT & NO FABRICATION: Answer the exact sub-question asked. If the sub-question asks about features, architecture, benchmarks, or changes, extract distinct atomic claims specifically about those features/benchmarks/changes — do NOT extract a bare release-date claim unless the sub-question asks when something was released. If the passage does not discuss the technical topic or entities in the sub-question, return an empty list `{"claims": []}`. NEVER fabricate or force a connection between unrelated text and the sub-question.
+6. MULTI-CLAIM COVERAGE: When a passage describes multiple distinct relevant facts or features, extract multiple discrete atomic claims (one fact per claim) rather than only the opening headline.
+7. Output MUST be valid JSON adhering strictly to:
    {
      "claims": [
        {
@@ -93,6 +95,76 @@ class ClaimExtractor:
         clean_text = " ".join(raw_text.lower().split())
         return clean_quote in clean_text
 
+    @staticmethod
+    def _select_relevant_passage(raw_text: str, sub_question: str, max_chars: int = 4000) -> str:
+        """Select a bounded excerpt prioritizing opening intro plus blocks matching sub-question facets."""
+        text = (raw_text or "").strip()
+        if len(text) <= max_chars:
+            return text
+
+        sq_tokens = extract_meaningful_tokens(sub_question)
+        blocks = [b.strip() for b in re.split(r"\n{2,}", text) if b.strip()]
+        if len(blocks) <= 1:
+            return text[:max_chars]
+
+        selected: List[int] = [0]
+        used = len(blocks[0])
+        if used > 1200:
+            return text[:max_chars]
+
+        scored: List[tuple[float, int]] = []
+        for idx in range(1, len(blocks)):
+            btok = extract_meaningful_tokens(blocks[idx])
+            overlap = len(sq_tokens & btok) / max(1, len(sq_tokens))
+            scored.append((overlap, idx))
+
+        for _, idx in sorted(scored, key=lambda row: (row[0], -row[1]), reverse=True):
+            block = blocks[idx]
+            needed = len(block) + 2
+            if used + needed <= max_chars:
+                selected.append(idx)
+                used += needed
+
+        selected.sort()
+        excerpt = "\n\n".join(blocks[i] for i in selected)
+        return excerpt[:max_chars]
+
+    @staticmethod
+    def _is_off_facet_date_substitution(claim_text: str, sub_question: str) -> bool:
+        """Reject bare release-date claims extracted for feature/benchmark/architecture sub-questions."""
+        sq_low = (sub_question or "").lower()
+        date_intent_terms = (
+            "when", "date", "release date", "released", "timeline",
+            "schedule", "year", "founded", "end of life", "eol",
+        )
+        if any(term in sq_low for term in date_intent_terms):
+            return False
+
+        non_date_intent_terms = (
+            "feature", "features", "new", "added", "introduced", "change",
+            "changes", "architecture", "benchmark", "benchmarks", "performance",
+            "capability", "capabilities", "improvement", "improvements",
+        )
+        if not any(term in sq_low for term in non_date_intent_terms):
+            return False
+
+        claim_low = (claim_text or "").lower()
+        is_release_date_claim = bool(
+            re.search(
+                r"\b(?:was\s+|became\s+)?(?:officially\s+)?released\s+on\b|\brelease\s+date\b",
+                claim_low,
+            )
+        )
+        if not is_release_date_claim:
+            return False
+
+        # Allow if the claim also genuinely states a concrete feature/capability alongside release
+        feature_predicates = (
+            "introduces", "adds", "includes", "supports", "improves",
+            "enables", "provides", "reduces", "increases", "faster",
+        )
+        return not any(pred in claim_low for pred in feature_predicates)
+
     def extract(
         self,
         source: Source,
@@ -106,7 +178,12 @@ class ClaimExtractor:
             logger.warning(f"Source {source.source_id} has insufficient text for claim extraction.")
             return []
 
-        passage_snippet = source.raw_text[:4000]
+        passage_snippet = self._select_relevant_passage(source.raw_text, sub_question, max_chars=4000)
+        count_hint = (
+            f"up to {max_claims} distinct atomic claims"
+            if max_claims is not None and max_claims > 0
+            else "the atomic claims"
+        )
 
         user_prompt = f"""Sub-Question: "{sub_question}"
 Source: {source.title} ({source.domain})
@@ -114,7 +191,7 @@ Source: {source.title} ({source.domain})
 Passage:
 {passage_snippet}
 
-Extract the atomic claims and exact quotes answering this sub-question as JSON:"""
+Extract {count_hint} and exact quotes directly answering this sub-question as JSON:"""
 
         self.last_error = None
         try:
@@ -169,12 +246,26 @@ Extract the atomic claims and exact quotes answering this sub-question as JSON:"
                 logger.debug(f"Discarding ungrounded claim on {source.source_id}: '{claim_text}'")
                 continue
 
-            # Semantic Grounding: Quote must share meaningful tokens/dates with the claim
+            # Semantic & numeric/date grounding: Quote must share meaningful tokens and any dates/years/metrics
             claim_tokens = extract_meaningful_tokens(claim_text)
             quote_tokens = extract_meaningful_tokens(exact_quote)
             if claim_tokens and quote_tokens and not (claim_tokens & quote_tokens):
                 rejected_semantic += 1
                 logger.debug(f"Discarding semantic-mismatch claim on {source.source_id}: '{claim_text}'")
+                continue
+
+            if not are_claim_dates_and_numbers_grounded_in_quote(claim_text, exact_quote):
+                rejected_semantic += 1
+                logger.debug(
+                    f"Discarding claim with ungrounded date/metric on {source.source_id}: '{claim_text}'"
+                )
+                continue
+
+            if self._is_off_facet_date_substitution(claim_text, sub_question):
+                rejected_offtopic += 1
+                logger.debug(
+                    f"Discarding off-facet release-date claim for '{sub_question}' on {source.source_id}: '{claim_text}'"
+                )
                 continue
 
             # Topic Relevance Guard: Claim must relate to the sub-question topic (prevents off-topic grammar/YouTube claims)
