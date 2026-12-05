@@ -464,7 +464,7 @@ class ReportSynthesizer:
             "retry_exhausted": context["retry_exhausted_count"],
         }
 
-        has_conflicts = status_counts.get("contradicted", 0) > 0 or bool(context["conflicts"])
+        has_conflicts = context["status_counts"].get("contradicted", 0) > 0 or bool(context["conflicts"])
         conflicts_instruction = (
             '["Descriptions of contradicted/conflicted claims referencing valid claim/source IDs"]'
             if has_conflicts
