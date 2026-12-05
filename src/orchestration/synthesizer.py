@@ -32,11 +32,12 @@ STRICT RULES:
 2. Include EVERY supplied sub_question_id in `sub_question_reports` exactly once, in order, and NEVER add extra sub-question IDs.
 3. For any sub-question whose `overall_status` is `no_claims`, state explicitly that no verified claims were extracted for it and return empty source lists `[]`.
 4. Do NOT change verification statuses or upgrade unsupported, contradicted, or failed claims into supported claims.
-5. Keep supporting citations and contradicting citations clearly distinct.
+5. Keep supporting citations and contradicting citations clearly distinct. Only mention contradictions or conflicting sources when contradicted_claims_count > 0.
 6. Do NOT cite unrelated or unavailable source IDs.
-7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations.
-8. Treat confidence scores as structured evidence heuristics, not factual truth probabilities.
-9. Return ONLY a valid JSON object matching the requested schema.
+7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations. Only describe verdict categories (supported, partially_supported, contradicted, unsupported, failed) that actually appear in the supplied verdict counts.
+8. When contradicted == 0 (in status_counts), set `unresolved_conflicts` strictly to `[]` and do NOT claim any conflicting or contradictory sources exist.
+9. Treat confidence scores as structured evidence heuristics, not factual truth probabilities.
+10. Return ONLY a valid JSON object matching the requested schema.
 """
 
 
@@ -51,6 +52,22 @@ class ReportSynthesizer:
     _CLAIM_ID_PATTERN = re.compile(r"\bCLM-[A-Za-z0-9_-]+\b")
     _SUBQ_ID_PATTERN = re.compile(r"\bSUB-[A-Za-z0-9_-]+\b")
     _SYNTHESIS_MAX_NEW_TOKENS = 1024
+    _CONTRADICTION_TERM_RE = re.compile(
+        r"\b(contradict(?:ed|ing|ory|ion|ions)?|conflict(?:s|ing|ed)?|disagree(?:s|d|ment)?)\b",
+        flags=re.IGNORECASE,
+    )
+    _CONFLICT_EXISTENCE_NEG_RE = re.compile(
+        r"\b(?:no|zero|0|without|not|neither)\s+(?:any\s+|unresolved\s+|detected\s+)?"
+        r"(?:contradict(?:ed|ing|ory|ion|ions)?|conflict(?:s|ing|ed)?|disagree(?:s|d|ment)?)\b",
+        flags=re.IGNORECASE,
+    )
+    _BLANKET_ALL_SUPPORTED_RE = re.compile(
+        r"\b(?:all|every)\s+claims?\s+(?:are|were|is\s+)?(?:fully\s+)?supported\b"
+        r"|\ball\s+claims?\s+resolved\s+cleanly\b"
+        r"|\bno\s+(?:source\s+)?evaluation\s+errors\b"
+        r"|\b100%\s+supported\b",
+        flags=re.IGNORECASE,
+    )
 
     @staticmethod
     def _supports_max_new_tokens(generate_fn: Any) -> bool:
@@ -447,6 +464,13 @@ class ReportSynthesizer:
             "retry_exhausted": context["retry_exhausted_count"],
         }
 
+        has_conflicts = status_counts.get("contradicted", 0) > 0 or bool(context["conflicts"])
+        conflicts_instruction = (
+            '["Descriptions of contradicted/conflicted claims referencing valid claim/source IDs"]'
+            if has_conflicts
+            else "[]"
+        )
+
         return (
             f"ORIGINAL QUERY: {original_query}\n"
             f"OVERALL CONFIDENCE: {overall_conf} ({overall_label})\n"
@@ -459,9 +483,10 @@ class ReportSynthesizer:
             f"SUB-QUESTIONS:\n{json.dumps(payload_sub_questions, indent=2)}\n\n"
             f"VERIFIED CLAIMS:\n{json.dumps(payload_claims, indent=2)}\n\n"
             f"VALID CITABLE SOURCES:\n{json.dumps(payload_sources, indent=2)}\n\n"
-            "Return ONLY valid JSON with this exact structure (using ONLY IDs from the ALLOWED lists above):\n"
+            "Return ONLY valid JSON with this exact structure (using ONLY IDs from the ALLOWED lists above; "
+            "ONLY mention verdict classes whose count > 0 in status_counts; set unresolved_conflicts to [] when contradicted == 0):\n"
             "{\n"
-            '  "executive_summary": "Grounded summary stating supported, partially supported, contradicted, unsupported, and failed claims, unanswered sub-questions, confidence score, and limitations.",\n'
+            '  "executive_summary": "Grounded summary accurately reflecting the verified findings, actual non-zero verdict counts, confidence score, and real limitations.",\n'
             '  "sub_question_reports": [\n'
             "    {\n"
             f'      "sub_question_id": "{example_sq_id}",\n'
@@ -471,11 +496,107 @@ class ReportSynthesizer:
             f'      "cited_source_ids": [{json.dumps(example_src_id) if allowed_source_ids else ""}]\n'
             "    }\n"
             "  ],\n"
-            '  "unresolved_conflicts": ["Descriptions of contradicted/conflicted claims referencing valid claim/source IDs"],\n'
+            f'  "unresolved_conflicts": {conflicts_instruction},\n'
             f'  "cited_source_ids": {json.dumps(allowed_source_ids)},\n'
-            '  "limitations": ["Explicit limitations, evaluation errors, unanswered sub-questions, and fallback metadata notes"]\n'
+            '  "limitations": ["Explicit limitations, evaluation errors, unanswered sub-questions, and fallback metadata notes; do NOT mention contradictions unless contradicted > 0"]\n'
             "}"
         )
+
+    @classmethod
+    def _has_affirmative_contradiction_mention(cls, text: str) -> bool:
+        """Return True if text asserts contradictions/conflicts without negating them."""
+        for match in cls._CONTRADICTION_TERM_RE.finditer(text or ""):
+            start = max(0, match.start() - 40)
+            prefix = (text or "")[start:match.start()]
+            # Split at sentence/clause boundaries so a negation earlier in the sentence doesn't mask a later clause
+            clause_prefix = re.split(r"[.;,!?\n]", prefix)[-1]
+            suffix = (text or "")[match.end():match.end() + 6]
+            if re.match(r"\s*[:=]\s*0\b", suffix):
+                continue
+            if re.search(r"\b(?:no|zero|0|without|not|neither)\b", clause_prefix, flags=re.IGNORECASE):
+                continue
+            return True
+        return False
+
+    @staticmethod
+    def _has_unnegated_term(text: str, pattern: str) -> bool:
+        for match in re.finditer(pattern, text or "", flags=re.IGNORECASE):
+            start = max(0, match.start() - 32)
+            clause_prefix = re.split(r"[.;,!?\n]", (text or "")[start:match.start()])[-1]
+            suffix = (text or "")[match.end():match.end() + 6]
+            if re.match(r"\s*[:=]\s*0\b", suffix):
+                continue
+            if re.search(r"\b(?:no|zero|0|without|not|neither|none)\b", clause_prefix, flags=re.IGNORECASE):
+                continue
+            return True
+        return False
+
+    def _validate_semantic_consistency(
+        self,
+        *,
+        exec_summary: str,
+        built_sub_reports: List[SubQuestionReport],
+        qwen_conflicts: List[str],
+        qwen_limits: List[str],
+        context: Dict[str, Any],
+    ) -> None:
+        """Reject Qwen synthesis outputs that semantically contradict actual verified outcomes."""
+        status_counts: Dict[str, int] = context["status_counts"]
+        contradicted_count = int(status_counts.get("contradicted", 0))
+        partially_supported_count = int(status_counts.get("partially_supported", 0))
+        unsupported_count = int(status_counts.get("unsupported", 0))
+        failed_count = int(status_counts.get("failed", 0))
+        has_conflicts = contradicted_count > 0 or bool(context["conflicts"])
+
+        if not has_conflicts:
+            if qwen_conflicts:
+                raise CitationGroundingError(
+                    "Model synthesis reported non-empty 'unresolved_conflicts' when contradicted_claims_count is 0."
+                )
+            if self._has_affirmative_contradiction_mention(exec_summary):
+                raise CitationGroundingError(
+                    "Model executive_summary reported contradictions/conflicts despite 0 contradicted claims."
+                )
+            for idx, lim in enumerate(qwen_limits):
+                if self._has_affirmative_contradiction_mention(lim):
+                    raise CitationGroundingError(
+                        f"Model limitation entry [{idx}] reported contradictions/conflicts despite 0 contradicted claims."
+                    )
+        else:
+            if self._CONFLICT_EXISTENCE_NEG_RE.search(exec_summary):
+                raise CitationGroundingError(
+                    "Model executive_summary denied contradictions despite contradicted claims existing."
+                )
+
+        for r in built_sub_reports:
+            meta = context["subq_meta"][r.sub_question_id]
+            sq_has_con = bool(meta["contradicting_ids"]) or meta["overall_status"] == "contradicted"
+            if not sq_has_con and self._has_affirmative_contradiction_mention(r.summary):
+                raise CitationGroundingError(
+                    f"Sub-question '{r.sub_question_id}' summary reported contradictions despite 0 contradicting sources."
+                )
+            if meta["overall_status"] in ("unsupported", "failed") and self._BLANKET_ALL_SUPPORTED_RE.search(r.summary):
+                raise CitationGroundingError(
+                    f"Sub-question '{r.sub_question_id}' summary falsely claimed support despite '{meta['overall_status']}' status."
+                )
+
+        if partially_supported_count == 0 and self._has_unnegated_term(exec_summary, r"\bpartially\s+supported\b"):
+            raise CitationGroundingError(
+                "Model executive_summary mentioned partially supported claims despite count=0."
+            )
+        if unsupported_count == 0 and self._has_unnegated_term(exec_summary, r"\bunsupported\b"):
+            raise CitationGroundingError(
+                "Model executive_summary mentioned unsupported claims despite count=0."
+            )
+        if failed_count == 0 and self._has_unnegated_term(exec_summary, r"\b(?:failed\s+claims?|claims?\s+failed)\b"):
+            raise CitationGroundingError(
+                "Model executive_summary mentioned failed claims despite count=0."
+            )
+
+        if not context["all_claims_resolved"] and self._BLANKET_ALL_SUPPORTED_RE.search(exec_summary):
+            raise CitationGroundingError(
+                "Model executive_summary overstated complete resolution despite unresolved items or evaluation errors."
+            )
 
     def _validate_text_id_references(
         self,
@@ -700,6 +821,14 @@ class ReportSynthesizer:
             else list(context["all_valid_citations"])
         )
 
+        self._validate_semantic_consistency(
+            exec_summary=exec_summary.strip(),
+            built_sub_reports=built_sub_reports,
+            qwen_conflicts=qwen_conflicts,
+            qwen_limits=qwen_limits,
+            context=context,
+        )
+
         return self._finalize_report(
             original_query=original_query,
             executive_summary=exec_summary.strip(),
@@ -851,12 +980,29 @@ class ReportSynthesizer:
                 f"All {len(claims)} claim(s) across {total_sqs} sub-question(s) verified cleanly without unresolved errors or unanswered sub-questions."
             )
         else:
+            active_counts = [
+                f"{k}={v}"
+                for k, v in (
+                    ("supported", status_counts["supported"]),
+                    ("partially_supported", status_counts["partially_supported"]),
+                    ("contradicted", status_counts["contradicted"]),
+                    ("unsupported", status_counts["unsupported"]),
+                    ("failed", status_counts["failed"]),
+                )
+                if v > 0
+            ]
+            unresolved_reasons: List[str] = []
+            if context["retry_exhausted_count"] > 0:
+                unresolved_reasons.append(f"retry_exhausted={context['retry_exhausted_count']}")
+            if len(unanswered_sq_ids) > 0:
+                unresolved_reasons.append(f"unanswered_sub_questions={len(unanswered_sq_ids)}")
+            if context["claims_with_eval_errors"] > 0:
+                unresolved_reasons.append(f"claims_with_evaluation_errors={context['claims_with_eval_errors']}")
+            summary_parts = active_counts + unresolved_reasons
             outcome_text = (
                 f"Completed with unresolved items ({context['resolution_status']}): "
-                f"supported={status_counts['supported']}, partially_supported={status_counts['partially_supported']}, "
-                f"contradicted={status_counts['contradicted']}, unsupported={status_counts['unsupported']}, "
-                f"failed={status_counts['failed']}, unanswered_sub_questions={len(unanswered_sq_ids)}, "
-                f"claims_with_evaluation_errors={context['claims_with_eval_errors']}."
+                + ", ".join(summary_parts)
+                + "."
             )
 
         overall_verification_outcome: Dict[str, Any] = {

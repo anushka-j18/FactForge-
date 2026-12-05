@@ -4,10 +4,12 @@ from copy import deepcopy
 from datetime import date, datetime, timezone
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from src.data.data_validator import ResearchDataValidator
 from src.data.research_loader import ResearchDataLoader
+from src.data.text_normalization import are_claims_semantically_equivalent, canonicalize_claim_signature, canonicalize_dates
 from src.verification.claim_verifier import ClaimVerifier
 
 from .confidence import ConfidenceScorer
@@ -80,9 +82,98 @@ class FactForgeOrchestrator:
 
     @staticmethod
     def _normalize_claim_key(claim_text: str, sub_question_id: str) -> Tuple[str, str]:
+        sig = canonicalize_claim_signature(claim_text or "")
+        if sig:
+            return (str(sub_question_id or "").strip(), sig)
         cleaned = re.sub(r"[^\w\s]", "", (claim_text or "").lower())
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         return (str(sub_question_id or "").strip(), cleaned)
+
+    @staticmethod
+    def _merge_alternate_origin_sources(primary: Dict[str, Any], duplicate: Dict[str, Any]) -> None:
+        primary_sid = str(primary.get("source_id", "")).strip()
+        alt_list = primary.setdefault("alternate_source_ids", [])
+        if not isinstance(alt_list, list):
+            alt_list = []
+            primary["alternate_source_ids"] = alt_list
+        raw_alt = duplicate.get("alternate_source_ids", [])
+        candidates = [duplicate.get("source_id"), *(raw_alt if isinstance(raw_alt, list) else [])]
+        for candidate in candidates:
+            clean_sid = str(candidate or "").strip()
+            if clean_sid and clean_sid != primary_sid and clean_sid not in alt_list:
+                alt_list.append(clean_sid)
+
+    def _compute_claim_pair_similarities(
+        self,
+        claim_a: str,
+        candidates: List[str],
+    ) -> Optional[List[float]]:
+        """Optionally compute cosine similarity via independence_filter encoder."""
+        if not candidates:
+            return None
+        ind_filter = getattr(self.verifier, "independence_filter", None)
+        encode_fn = getattr(ind_filter, "_encode_texts", None)
+        if not callable(encode_fn):
+            return None
+        try:
+            texts = [canonicalize_dates(claim_a), *[canonicalize_dates(c) for c in candidates]]
+            embs = encode_fn(texts)
+            sims = (embs[0:1] @ embs[1:].T).squeeze(0).tolist()
+            if isinstance(sims, float):
+                return [sims]
+            return [float(s) for s in sims]
+        except Exception:
+            return None
+
+    def _deduplicate_claims_within_subquestions(
+        self,
+        raw_claims: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Merge duplicate or semantically equivalent claims within the same sub-question."""
+        claims: List[Dict[str, Any]] = []
+        claims_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        claims_by_sq: Dict[str, List[Dict[str, Any]]] = {}
+
+        for raw_claim in raw_claims:
+            sq_id = str(raw_claim.get("sub_question_id", "")).strip()
+            claim_text = str(raw_claim.get("claim_text", ""))
+            key = self._normalize_claim_key(claim_text, sq_id)
+
+            matched_primary: Optional[Dict[str, Any]] = None
+            if key[1] and key in claims_by_key:
+                matched_primary = claims_by_key[key]
+            elif key[1] and sq_id in claims_by_sq:
+                existing_in_sq = claims_by_sq[sq_id]
+                sims = self._compute_claim_pair_similarities(
+                    claim_text,
+                    [str(c.get("claim_text", "")) for c in existing_in_sq],
+                )
+                for idx, candidate in enumerate(existing_in_sq):
+                    sim_score = sims[idx] if sims is not None and idx < len(sims) else None
+                    if are_claims_semantically_equivalent(
+                        str(candidate.get("claim_text", "")),
+                        claim_text,
+                        similarity_score=sim_score,
+                    ):
+                        matched_primary = candidate
+                        break
+
+            if matched_primary is not None:
+                self._merge_alternate_origin_sources(matched_primary, raw_claim)
+                continue
+
+            claim_entry = deepcopy(raw_claim)
+            existing_alt = claim_entry.get("alternate_source_ids")
+            if isinstance(existing_alt, list):
+                claim_entry["alternate_source_ids"] = [str(s) for s in existing_alt if s]
+            else:
+                claim_entry["alternate_source_ids"] = []
+            if key[1]:
+                claims_by_key[key] = claim_entry
+                claims_by_sq.setdefault(sq_id, []).append(claim_entry)
+            claims.append(claim_entry)
+
+        return claims
 
     def _record_transition(
         self,
@@ -205,6 +296,7 @@ class FactForgeOrchestrator:
         synthesize: bool = True,
         reference_date: Optional[date | datetime] = None,
     ) -> OrchestrationRunResult:
+        t_orch_start = time.perf_counter()
         if isinstance(reference_date, datetime):
             run_ref_date: date = reference_date.date()
         elif isinstance(reference_date, date):
@@ -213,6 +305,7 @@ class FactForgeOrchestrator:
             run_ref_date = datetime.now(timezone.utc).date()
 
         # Step 1: Load and validate
+        t_val_start = time.perf_counter()
         data = self.loader.load(research_input)
         validation = self.validator.validate(data)
         original_query = str(data.get("original_query", "")) if isinstance(data, dict) else ""
@@ -292,26 +385,8 @@ class FactForgeOrchestrator:
         raw_claims: List[Dict[str, Any]] = data["extracted_claims"]
         sub_questions: List[Dict[str, Any]] = data["sub_questions"]
 
-        # Deduplicate claims by (sub_question_id, normalized_claim_text) while preserving all origin source IDs
-        claims: List[Dict[str, Any]] = []
-        claims_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for raw_claim in raw_claims:
-            key = self._normalize_claim_key(
-                str(raw_claim.get("claim_text", "")),
-                str(raw_claim.get("sub_question_id", "")),
-            )
-            if key[1] and key in claims_by_key:
-                primary = claims_by_key[key]
-                alt_sid = str(raw_claim.get("source_id", "")).strip()
-                if alt_sid:
-                    alt_list = primary.setdefault("alternate_source_ids", [])
-                    if alt_sid != str(primary.get("source_id", "")).strip() and alt_sid not in alt_list:
-                        alt_list.append(alt_sid)
-                continue
-            claim_entry = deepcopy(raw_claim)
-            if key[1]:
-                claims_by_key[key] = claim_entry
-            claims.append(claim_entry)
+        # Deduplicate equivalent claims within the same sub-question while preserving all origin source IDs
+        claims = self._deduplicate_claims_within_subquestions(raw_claims)
         deduplicated_claims_count = len(raw_claims) - len(claims)
 
         subq_text_map = {
@@ -325,6 +400,8 @@ class FactForgeOrchestrator:
         independent_sources = self.verifier.filter_independent_sources(
             sources, threshold=self.similarity_threshold
         )
+        t_val_end = time.perf_counter()
+        t_ver_start = t_val_end
         self._emit_progress(
             f"Validation & independence filter: {len(independent_sources)}/{len(sources)} "
             f"independent source(s), {len(claims)} unique claim(s)"
@@ -667,8 +744,10 @@ class FactForgeOrchestrator:
             retry_exhausted_count=retry_exhausted_count,
             sub_questions=sub_questions,
         )
+        t_ver_end = time.perf_counter()
 
         # Step 6: Report synthesis
+        t_synth_start = t_ver_end
         synthesized_report: Optional[SynthesizedReport] = None
         if synthesize:
             self._emit_progress(f"Synthesizing verification report for {len(claim_results)} claim(s)...")
@@ -679,6 +758,19 @@ class FactForgeOrchestrator:
                 sources=source_metadata,
                 resolution_summary=resolution_summary,
             )
+        t_synth_end = time.perf_counter()
+        stage_timings_seconds = {
+            "validation_and_filtering_seconds": round(t_val_end - t_val_start, 3),
+            "verification_and_retries_seconds": round(t_ver_end - t_ver_start, 3),
+            "synthesis_seconds": round(t_synth_end - t_synth_start, 3),
+            "orchestration_total_seconds": round(t_synth_end - t_orch_start, 3),
+        }
+        self._emit_progress(
+            "Stage timings (s): "
+            f"validation_filter={stage_timings_seconds['validation_and_filtering_seconds']:.2f}s, "
+            f"verification={stage_timings_seconds['verification_and_retries_seconds']:.2f}s, "
+            f"synthesis={stage_timings_seconds['synthesis_seconds']:.2f}s"
+        )
 
         transitions = self._collect_transitions()
         avg_conf = (
@@ -768,6 +860,7 @@ class FactForgeOrchestrator:
                 "transition_count": len(transitions),
                 "overall_confidence": avg_conf,
                 "overall_confidence_label": overall_label,
+                "stage_timings_seconds": stage_timings_seconds,
                 **resolution_summary,
             },
         )

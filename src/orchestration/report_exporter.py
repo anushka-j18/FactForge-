@@ -309,6 +309,11 @@ class ReportExporter:
                 f"- **Unanswered Sub-Questions Count:** {summary.get('unanswered_sub_questions', len(unanswered_ids))}",
             ]
         )
+        timings = summary.get("stage_timings_seconds")
+        if isinstance(timings, dict) and timings:
+            timing_bits = ", ".join(f"{k}={v:.2f}s" for k, v in timings.items() if isinstance(v, (int, float)))
+            if timing_bits:
+                lines.append(f"- **Stage Timings:** `{timing_bits}`")
 
         lines.extend(["", "## 13. Limitations and Final Conclusion", "### Models Actually Used"])
         if models_used:
@@ -334,10 +339,26 @@ class ReportExporter:
                 f"(overall heuristic confidence {overall_conf:.2f} {overall_label})."
             )
         elif summary.get("pipeline_completed"):
+            reasons_list: List[str] = []
+            if summary.get("contradicted", 0) > 0:
+                reasons_list.append(f"{summary['contradicted']} claim(s) contradicted")
+            if summary.get("unsupported", 0) > 0:
+                reasons_list.append(f"{summary['unsupported']} claim(s) unsupported")
+            if summary.get("failed", 0) > 0:
+                reasons_list.append(f"{summary['failed']} claim(s) failed verification")
+            if summary.get("claims_with_evaluation_errors", 0) > 0:
+                reasons_list.append(
+                    f"{summary['claims_with_evaluation_errors']} claim(s) recorded "
+                    f"{summary.get('total_evaluation_errors', 0)} source evaluation error(s)"
+                )
+            if summary.get("retry_exhausted", 0) > 0:
+                reasons_list.append(f"{summary['retry_exhausted']} claim(s) exhausted retries")
+            if summary.get("unanswered_sub_questions", 0) > 0:
+                reasons_list.append(f"{summary['unanswered_sub_questions']} sub-question(s) received no claims")
+            reason_clause = "; ".join(reasons_list) if reasons_list else "one or more claims remained incompletely resolved"
             conclusion = (
                 f"The verification pipeline completed execution (`resolution_status={summary.get('resolution_status', 'completed_with_unresolved')}`), "
-                "but full verification did not succeed because one or more claims remained unsupported/contradicted/failed, "
-                "recorded source evaluation errors, exhausted retries, or sub-questions received no claims. "
+                f"but full verification did not succeed because {reason_clause}. "
                 "Review Section 11 and Section 7 before relying on incomplete findings."
             )
         else:

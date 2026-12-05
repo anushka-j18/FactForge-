@@ -1,0 +1,350 @@
+"""Shared pure-Python text normalization, claim equivalence, and quote quality utilities."""
+
+from __future__ import annotations
+
+from datetime import date
+import re
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+
+
+_MONTH_MAP: Dict[str, int] = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+_MONTH_NAMES_RE = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+_ISO_DATE_RE = re.compile(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")
+_MDY_DATE_RE = re.compile(
+    rf"\b({_MONTH_NAMES_RE})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,|\s)+(\d{{4}})\b",
+    flags=re.IGNORECASE,
+)
+_DMY_DATE_RE = re.compile(
+    rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_NAMES_RE})\.?(?:,|\s)+(\d{{4}})\b",
+    flags=re.IGNORECASE,
+)
+
+_NAVIGATION_BOILERPLATE_EXACT: Set[str] = {
+    "on this page",
+    "in this article",
+    "in this guide",
+    "table of contents",
+    "contents",
+    "jump to content",
+    "jump to navigation",
+    "skip to content",
+    "skip to main content",
+    "read more",
+    "learn more",
+    "click here",
+    "see also",
+    "references",
+    "external links",
+    "navigation",
+    "menu",
+    "main menu",
+    "home",
+    "search",
+    "sign in",
+    "log in",
+    "subscribe",
+    "cookie policy",
+    "privacy policy",
+    "terms of use",
+    "all rights reserved",
+    "frequently asked questions",
+    "related articles",
+    "related posts",
+    "previous",
+    "next",
+    "back to top",
+    "share this",
+}
+
+_NAVIGATION_LINE_PREFIXES: Tuple[str, ...] = (
+    "on this page",
+    "table of contents",
+    "jump to ",
+    "skip to ",
+    "back to top",
+    "share this",
+    "read more",
+    "sign in",
+    "log in",
+)
+
+_STOPWORDS: Set[str] = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "am", "in", "on", "at", "to", "for", "of", "with", "by", "from", "and",
+    "or", "as", "that", "this", "these", "those", "it", "its", "their", "them",
+    "they", "we", "you", "our", "your", "has", "have", "had", "do", "does",
+    "did", "can", "could", "will", "would", "shall", "should", "may", "might",
+    "into", "also", "while", "about", "page", "article", "section", "contents",
+}
+
+_NEGATION_WORDS: Set[str] = {
+    "not", "no", "never", "without", "neither", "nor", "cannot", "cant",
+    "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "wont",
+    "wouldnt", "shouldnt", "couldnt", "none", "nothing", "nowhere",
+}
+
+_QUALIFIER_WORDS: Set[str] = {
+    "only", "except", "unless", "however", "although", "though", "whereas",
+    "deprecated", "unsupported", "requires", "required", "require", "if",
+    "minimum", "maximum", "least", "most", "more", "less", "faster", "slower",
+    "better", "worse", "older", "newer", "before", "after", "until", "since",
+    "beta", "alpha", "preview", "experimental", "rc", "sharded", "enterprise",
+    "community", "cloud", "managed", "selfhosted", "approx", "approximately",
+    "partially", "mostly", "primarily", "typically",
+}
+
+_CANONICAL_LEMMA_MAP: Dict[str, str] = {
+    "released": "release",
+    "releases": "release",
+    "releasing": "release",
+    "supports": "support",
+    "supported": "support",
+    "supporting": "support",
+    "improves": "improve",
+    "improved": "improve",
+    "improving": "improve",
+    "reduces": "reduce",
+    "reduced": "reduce",
+    "reducing": "reduce",
+    "scales": "scale",
+    "scaled": "scale",
+    "scaling": "scale",
+    "uses": "use",
+    "used": "use",
+    "using": "use",
+    "provides": "provide",
+    "provided": "provide",
+    "providing": "provide",
+    "enforces": "enforce",
+    "enforced": "enforce",
+    "transactions": "transaction",
+    "dates": "date",
+    "versions": "version",
+}
+
+
+def _format_valid_date(year_s: str, month: int, day_s: str) -> Optional[str]:
+    try:
+        y = int(year_s)
+        d = int(day_s)
+        return date(y, month, d).isoformat()
+    except ValueError:
+        return None
+
+
+def canonicalize_dates(text: str) -> str:
+    """Convert unambiguous calendar dates into ISO YYYY-MM-DD strings."""
+    if not text:
+        return ""
+
+    def _iso_repl(match: re.Match[str]) -> str:
+        formatted = _format_valid_date(match.group(1), int(match.group(2)), match.group(3))
+        return formatted if formatted is not None else match.group(0)
+
+    def _mdy_repl(match: re.Match[str]) -> str:
+        month = _MONTH_MAP.get(match.group(1).lower())
+        if month is None:
+            return match.group(0)
+        formatted = _format_valid_date(match.group(3), month, match.group(2))
+        return formatted if formatted is not None else match.group(0)
+
+    def _dmy_repl(match: re.Match[str]) -> str:
+        month = _MONTH_MAP.get(match.group(2).lower())
+        if month is None:
+            return match.group(0)
+        formatted = _format_valid_date(match.group(3), month, match.group(1))
+        return formatted if formatted is not None else match.group(0)
+
+    out = _ISO_DATE_RE.sub(_iso_repl, text)
+    out = _MDY_DATE_RE.sub(_mdy_repl, out)
+    out = _DMY_DATE_RE.sub(_dmy_repl, out)
+    return out
+
+
+def _stem_token(token: str) -> str:
+    low = token.lower()
+    return _CANONICAL_LEMMA_MAP.get(low, low)
+
+
+def extract_numbers_and_dates(text: str) -> Tuple[str, ...]:
+    """Extract canonical dates (YYYY-MM-DD) and numeric/version identifiers."""
+    canonical = canonicalize_dates(text or "")
+    dates: List[str] = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", canonical)
+    stripped_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", canonical)
+    nums: List[str] = re.findall(r"\b\d+(?:\.\d+)*%?\b", stripped_dates)
+    return tuple(sorted(set(dates + nums)))
+
+
+def _canonicalize_predicate_phrases(text: str) -> str:
+    canonical = canonicalize_dates((text or "").lower())
+    # Align "the release date of X is YYYY-MM-DD" with "X released on YYYY-MM-DD"
+    canonical = re.sub(
+        r"\b(?:the\s+)?release\s+date\s+(?:of|for)\b",
+        " release ",
+        canonical,
+    )
+    canonical = re.sub(r"\binitial\s+release\b", " release ", canonical)
+    return canonical
+
+
+def extract_meaningful_tokens(text: str) -> Set[str]:
+    """Extract stemmed content, numeric, and canonical date tokens from text."""
+    canonical = _canonicalize_predicate_phrases(text)
+    dates = set(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", canonical))
+    without_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", canonical)
+    raw_tokens = re.findall(r"\b[a-z0-9]+(?:\.[0-9]+)*\b", without_dates)
+    tokens: Set[str] = set(dates)
+    for tok in raw_tokens:
+        if tok in _STOPWORDS:
+            continue
+        if len(tok) == 1 and not tok.isdigit():
+            continue
+        tokens.add(_stem_token(tok))
+    return tokens
+
+
+def canonicalize_claim_signature(text: str) -> str:
+    """Build a canonical normalized signature preserving sorted dates/versions cleanly."""
+    canonical = _canonicalize_predicate_phrases(text)
+    dates = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", canonical)
+    body = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", canonical)
+    body = re.sub(r"[^\w\s]", " ", body)
+    parts = [_stem_token(w) for w in body.split() if w]
+    filtered = [w for w in parts if w not in {"a", "an", "the", "is", "are", "was", "were", "on", "of", "for", "by"}]
+    return " ".join(filtered + sorted(dates)).strip()
+
+
+def _extract_flags(text: str, flag_words: Set[str]) -> Tuple[str, ...]:
+    raw = re.findall(r"\b[a-z0-9']+\b", (text or "").lower())
+    cleaned = {w.replace("'", "") for w in raw}
+    return tuple(sorted(cleaned & flag_words))
+
+
+def are_claims_semantically_equivalent(
+    claim_a: str,
+    claim_b: str,
+    *,
+    similarity_score: Optional[float] = None,
+) -> bool:
+    """
+    Determine whether two claims within the same sub-question express the same fact.
+
+    Strict safety guards prevent merging distinct facts, versions, dates, negations,
+    or qualified conditions.
+    """
+    norm_a = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", (claim_a or "").lower())).strip()
+    norm_b = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", (claim_b or "").lower())).strip()
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+
+    # 1. Exact numeric, version, and canonical date parity
+    if extract_numbers_and_dates(claim_a) != extract_numbers_and_dates(claim_b):
+        return False
+
+    # 2. Negation & qualification parity
+    if _extract_flags(claim_a, _NEGATION_WORDS) != _extract_flags(claim_b, _NEGATION_WORDS):
+        return False
+    if _extract_flags(claim_a, _QUALIFIER_WORDS) != _extract_flags(claim_b, _QUALIFIER_WORDS):
+        return False
+
+    # 3. Canonical signature check
+    sig_a = canonicalize_claim_signature(claim_a)
+    sig_b = canonicalize_claim_signature(claim_b)
+    if sig_a and sig_a == sig_b:
+        return True
+
+    # 4. Content token overlap + optional semantic similarity
+    tokens_a = extract_meaningful_tokens(claim_a)
+    tokens_b = extract_meaningful_tokens(claim_b)
+    if not tokens_a or not tokens_b:
+        return False
+    if tokens_a == tokens_b:
+        return True
+
+    union_size = len(tokens_a | tokens_b)
+    jaccard = len(tokens_a & tokens_b) / union_size if union_size else 0.0
+    if similarity_score is not None:
+        return similarity_score >= 0.88 and jaccard >= 0.72
+    return jaccard >= 0.85
+
+
+def strip_leading_navigation_lines(quote: str) -> str:
+    """Trim pure navigation/TOC header lines from the start of a multi-line quote."""
+    lines = (quote or "").splitlines()
+    while len(lines) > 1:
+        first_norm = re.sub(r"\s+", " ", lines[0]).strip().lower().rstrip(":")
+        if (
+            not first_norm
+            or first_norm in _NAVIGATION_BOILERPLATE_EXACT
+            or any(first_norm.startswith(prefix) for prefix in _NAVIGATION_LINE_PREFIXES)
+        ):
+            lines.pop(0)
+        else:
+            break
+    return "\n".join(lines).strip()
+
+
+def is_substantive_quote(quote: str) -> bool:
+    """Reject navigation text, headings, labels, and trivial fragments."""
+    cleaned = (quote or "").strip()
+    if not cleaned:
+        return False
+
+    norm_plain = re.sub(r"\s+", " ", cleaned).strip().casefold()
+    norm_no_punct = re.sub(r"[^\w\s]", "", norm_plain).strip()
+
+    if norm_plain in _NAVIGATION_BOILERPLATE_EXACT or norm_no_punct in _NAVIGATION_BOILERPLATE_EXACT:
+        return False
+    if len(cleaned.splitlines()) == 1 and cleaned.endswith(":"):
+        return False
+
+    # Pure markdown heading without factual detail
+    if cleaned.startswith("#") and len(norm_no_punct.split()) < 6 and not extract_numbers_and_dates(cleaned):
+        return False
+
+    words = [w for w in norm_no_punct.split() if w]
+    if len(words) < 3 and not extract_numbers_and_dates(cleaned):
+        return False
+
+    meaningful = extract_meaningful_tokens(cleaned)
+    if len(meaningful) < 2:
+        return False
+
+    return True
+
+
+def is_quote_relevant_to_claim(
+    claim_text: str,
+    quote: str,
+    *,
+    similarity_score: Optional[float] = None,
+) -> bool:
+    """Require supporting/contradicting quotes to relate substantively to the claim."""
+    if not is_substantive_quote(quote):
+        return False
+
+    claim_tokens = extract_meaningful_tokens(claim_text)
+    quote_tokens = extract_meaningful_tokens(quote)
+    if claim_tokens and quote_tokens and (claim_tokens & quote_tokens):
+        return True
+
+    if similarity_score is not None and similarity_score >= 0.30:
+        return True
+
+    return False

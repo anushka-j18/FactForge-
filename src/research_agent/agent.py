@@ -21,6 +21,7 @@ import re
 from typing import Dict, List, Literal, Optional
 from datetime import datetime, timezone
 
+from src.data.text_normalization import are_claims_semantically_equivalent, canonicalize_claim_signature
 from .schemas import Claim, Source, SubQuestion, ResearchAgentOutput
 from .query_decomposer import QueryDecomposer, decompose_question
 from .search_engine import DuckDuckGoSearcher, normalize_url, search_sources
@@ -93,9 +94,24 @@ class ResearchAgent:
 
     @staticmethod
     def _normalize_claim_key(claim_text: str, sub_question_id: str) -> tuple[str, str]:
+        sig = canonicalize_claim_signature(claim_text or "")
+        if sig:
+            return (sub_question_id, sig)
         normalized = re.sub(r"[^\w\s]", "", (claim_text or "").lower())
         normalized = re.sub(r"\s+", " ", normalized).strip()
         return (sub_question_id, normalized)
+
+    @staticmethod
+    def _merge_origin_source_id(existing: Claim, duplicate: Claim) -> None:
+        candidates = [duplicate.source_id, *(duplicate.alternate_source_ids or [])]
+        for sid in candidates:
+            clean_sid = str(sid or "").strip()
+            if (
+                clean_sid
+                and clean_sid != existing.source_id
+                and clean_sid not in existing.alternate_source_ids
+            ):
+                existing.alternate_source_ids.append(clean_sid)
 
     def run(self, question: str, sources_per_sub_question: Optional[int] = None) -> ResearchAgentOutput:
         """Executes the full research pipeline across all sub-questions synchronously."""
@@ -113,7 +129,8 @@ class ResearchAgent:
         all_claims: List[Claim] = []
 
         sources_by_url: dict[str, Source] = {}
-        seen_claim_keys: set[tuple[str, str]] = set()
+        seen_claims_by_sq: dict[str, List[Claim]] = {}
+        seen_claim_keys: dict[tuple[str, str], Claim] = {}
         extraction_errors: List[Dict[str, str]] = []
         source_counter = 1
         claim_counter = 1
@@ -205,9 +222,19 @@ class ResearchAgent:
                     ):
                         break
                     claim_key = self._normalize_claim_key(c.claim_text, sq_id)
-                    if not claim_key[1] or claim_key in seen_claim_keys:
+                    if not claim_key[1]:
                         continue
-                    seen_claim_keys.add(claim_key)
+                    existing_match = seen_claim_keys.get(claim_key)
+                    if existing_match is None:
+                        for candidate in seen_claims_by_sq.get(sq_id, []):
+                            if are_claims_semantically_equivalent(candidate.claim_text, c.claim_text):
+                                existing_match = candidate
+                                break
+                    if existing_match is not None:
+                        self._merge_origin_source_id(existing_match, c)
+                        continue
+                    seen_claim_keys[claim_key] = c
+                    seen_claims_by_sq.setdefault(sq_id, []).append(c)
                     c.claim_id = f"CLM-{claim_counter:03d}"
                     all_claims.append(c)
                     claim_counter += 1

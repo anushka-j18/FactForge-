@@ -1,7 +1,14 @@
 from __future__ import annotations
 import hashlib
+import inspect
 import re
 from typing import List, Dict, Any, Optional, Literal, Set, Tuple
+from src.data.text_normalization import (
+    extract_meaningful_tokens,
+    extract_numbers_and_dates,
+    is_quote_relevant_to_claim,
+    is_substantive_quote,
+)
 from .independence import SourceIndependenceFilter
 
 class ClaimVerifier:
@@ -50,15 +57,20 @@ class ClaimVerifier:
     8. If no exact verbatim quotation can be identified in the supplied source evidence, choose INSUFFICIENT_EVIDENCE rather than inventing a quotation.
     9. Distinguish partial support from complete support.
     10. Explain your decision using ONLY the supplied source evidence.
+    11. Keep "reasoning" concise (1-2 sentences) and keep "evidence_quote" to 1-2 concise verbatim sentences directly supporting or contradicting the claim.
+    12. NEVER quote navigation labels, menus, headings (such as "On this page" or "Table of contents"), or dump whole paragraphs in "evidence_quote".
 
     Return ONLY the required JSON object (no surrounding prose):
 
     {
         "verdict": "SUPPORTED",
-        "reasoning": "Explanation based on the supplied evidence.",
+        "reasoning": "Concise explanation based on the supplied evidence.",
         "evidence_quote": "Exact contiguous verbatim quotation from the supplied source, or \"\" for INSUFFICIENT_EVIDENCE."
     }
     """
+
+    _VERIFICATION_MAX_NEW_TOKENS = 240
+    _MAX_PROMPT_EVIDENCE_CHARS = 2400
 
     def __init__(self, qwen_model, similarity_model_name: str = "all-MiniLM-L6-v2"):
         """
@@ -69,6 +81,103 @@ class ClaimVerifier:
         self._verification_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.cache_hits: int = 0
         self.cache_misses: int = 0
+
+    @staticmethod
+    def _supports_max_new_tokens(generate_fn: Any) -> bool:
+        try:
+            sig = inspect.signature(generate_fn)
+        except (TypeError, ValueError):
+            return False
+        params = sig.parameters
+        if "max_new_tokens" in params:
+            return params["max_new_tokens"].kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    @staticmethod
+    def _select_focused_evidence_windows(
+        claim_text: str,
+        evidence_text: str,
+        *,
+        max_chars: int = _MAX_PROMPT_EVIDENCE_CHARS,
+    ) -> str:
+        """Select claim-relevant contiguous passage windows from long sources for prompt efficiency."""
+        text = (evidence_text or "").strip()
+        if len(text) <= max_chars:
+            return text
+
+        claim_tokens = extract_meaningful_tokens(claim_text)
+        claim_nums = set(extract_numbers_and_dates(claim_text))
+
+        lines = text.splitlines()
+        blocks: List[str] = []
+        current_lines: List[str] = []
+        current_len = 0
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                if current_lines:
+                    blocks.append("\n".join(current_lines))
+                    current_lines = []
+                    current_len = 0
+                continue
+            # Split oversized single blocks at ~650 chars
+            if current_len + len(stripped) + 1 > 650 and current_lines:
+                blocks.append("\n".join(current_lines))
+                current_lines = [line]
+                current_len = len(line)
+            else:
+                current_lines.append(line)
+                current_len += len(line) + 1
+        if current_lines:
+            blocks.append("\n".join(current_lines))
+
+        if len(blocks) <= 1:
+            return text[:max_chars]
+
+        scored: List[Tuple[float, int, str]] = []
+        for idx, block in enumerate(blocks):
+            if not is_substantive_quote(block) and not extract_numbers_and_dates(block):
+                scored.append((-1.0, idx, block))
+                continue
+            block_tokens = extract_meaningful_tokens(block)
+            block_nums = set(extract_numbers_and_dates(block))
+            token_overlap = len(claim_tokens & block_tokens) / max(1, len(claim_tokens))
+            num_overlap = len(claim_nums & block_nums)
+            score = token_overlap + (0.5 * num_overlap)
+            scored.append((score, idx, block))
+
+        ranked = sorted(scored, key=lambda row: (row[0], -row[1]), reverse=True)
+        selected_indices: List[int] = []
+        used_chars = 0
+        for score, idx, block in ranked:
+            if score < 0 and selected_indices:
+                continue
+            needed = len(block) + (5 if selected_indices else 0)
+            if used_chars + needed <= max_chars:
+                selected_indices.append(idx)
+                used_chars += needed
+            elif not selected_indices:
+                selected_indices.append(idx)
+                break
+
+        selected_indices.sort()
+        excerpt = "\n...\n".join(blocks[i] for i in selected_indices)
+        return excerpt[:max_chars] if len(excerpt) > max_chars else excerpt
+
+    def _quote_similarity(self, claim_text: str, evidence_quote: str) -> Optional[float]:
+        encode_fn = getattr(self.independence_filter, "_encode_texts", None)
+        if not callable(encode_fn):
+            return None
+        try:
+            embs = encode_fn([claim_text, evidence_quote])
+            return float((embs[0] * embs[1]).sum().item())
+        except Exception:
+            return None
 
     def _model_cache_id(self) -> str:
         """Return an identifier distinguishing model class, configured name, and instance."""
@@ -106,18 +215,26 @@ class ClaimVerifier:
 
         self.cache_misses += 1
 
+        focused_evidence = self._select_focused_evidence_windows(claim_text, evidence_text)
         user_prompt = f"""
         CLAIM:
         {claim_text}
 
         SOURCE EVIDENCE:
-        {evidence_text}
+        {focused_evidence}
         """
 
-        result = self.qwen.generate_json(
-            system_prompt=self.SYSTEM_PROMPT,
-            user_prompt=user_prompt
-        )
+        if self._supports_max_new_tokens(self.qwen.generate_json):
+            result = self.qwen.generate_json(
+                system_prompt=self.SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                max_new_tokens=self._VERIFICATION_MAX_NEW_TOKENS,
+            )
+        else:
+            result = self.qwen.generate_json(
+                system_prompt=self.SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+            )
 
         if not isinstance(result, dict):
             raise ValueError("Qwen response must be a dictionary.")
@@ -128,10 +245,11 @@ class ClaimVerifier:
         if missing:
             raise ValueError(f"Qwen response missing fields: {missing}")
 
-        verdict = result["verdict"]
+        raw_verdict = result["verdict"]
+        verdict = str(raw_verdict).strip().upper() if isinstance(raw_verdict, str) else raw_verdict
 
         if verdict not in self.VALID_VERDICTS:
-            raise ValueError(f"Invalid verification verdict: {verdict}")
+            raise ValueError(f"Invalid verification verdict: {raw_verdict}")
 
         reasoning = result["reasoning"]
         evidence_quote = result["evidence_quote"]
@@ -142,12 +260,29 @@ class ClaimVerifier:
         if not isinstance(evidence_quote, str):
             raise ValueError("Evidence quote must be a string.")
 
+        if verdict in ("SUPPORTED", "CONTRADICTED") and not evidence_quote.strip():
+            raise ValueError(f"Qwen returned empty evidence_quote for {verdict} verdict.")
+
         if evidence_quote:
             normalized_quote = self.normalize_text(evidence_quote)
             normalized_evidence = self.normalize_text(evidence_text)
 
             if normalized_quote not in normalized_evidence:
                 raise ValueError("Qwen returned a quotation not found in source evidence.")
+
+            if verdict in ("SUPPORTED", "CONTRADICTED"):
+                if not is_substantive_quote(evidence_quote):
+                    raise ValueError(
+                        "Qwen returned a non-substantive or navigation quotation."
+                    )
+                if not is_quote_relevant_to_claim(claim_text, evidence_quote):
+                    sim_score = self._quote_similarity(claim_text, evidence_quote)
+                    if not is_quote_relevant_to_claim(
+                        claim_text, evidence_quote, similarity_score=sim_score
+                    ):
+                        raise ValueError(
+                            "Qwen returned an evidence_quote unrelated to the claim."
+                        )
 
         verified_output = {
             "verdict": verdict,

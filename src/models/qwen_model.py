@@ -158,6 +158,96 @@ class QwenModel:
 
         return response
 
+    @staticmethod
+    def _sanitize_complete_json_text(text: str) -> str:
+        """
+        Repair benign JSON formatting quirks (literal control chars inside strings
+        and trailing commas before '}' or ']') without closing truncated objects.
+        """
+        out: list[str] = []
+        in_string = False
+        escaped = False
+        for ch in text:
+            if in_string:
+                if escaped:
+                    out.append(ch)
+                    escaped = False
+                elif ch == "\\":
+                    out.append(ch)
+                    escaped = True
+                elif ch == '"':
+                    out.append(ch)
+                    in_string = False
+                elif ch == "\n":
+                    out.append("\\n")
+                elif ch == "\r":
+                    out.append("\\r")
+                elif ch == "\t":
+                    out.append("\\t")
+                else:
+                    out.append(ch)
+            else:
+                out.append(ch)
+                if ch == '"':
+                    in_string = True
+
+        cleaned = "".join(out)
+        # Remove trailing commas only outside strings
+        out2: list[str] = []
+        in_str2 = False
+        esc2 = False
+        n = len(cleaned)
+        i = 0
+        while i < n:
+            ch = cleaned[i]
+            if in_str2:
+                out2.append(ch)
+                if esc2:
+                    esc2 = False
+                elif ch == "\\":
+                    esc2 = True
+                elif ch == '"':
+                    in_str2 = False
+                i += 1
+                continue
+
+            if ch == '"':
+                in_str2 = True
+                out2.append(ch)
+                i += 1
+                continue
+
+            if ch == ",":
+                j = i + 1
+                while j < n and cleaned[j] in " \t\r\n":
+                    j += 1
+                if j < n and cleaned[j] in "}]":
+                    i += 1
+                    continue
+            out2.append(ch)
+            i += 1
+
+        return "".join(out2)
+
+    @classmethod
+    def _strip_markdown_fences(cls, response: str) -> str:
+        text = response.strip()
+        if text.startswith("```"):
+            text = text.split("\n", 1)[-1]
+            return text.rsplit("```", 1)[0].strip()
+
+        start_brace = text.find("{")
+        start_bracket = text.find("[")
+        if start_bracket != -1 and (start_brace == -1 or start_bracket < start_brace):
+            return text
+        fence_start = text.find("```")
+        if fence_start != -1 and (start_brace == -1 or fence_start < start_brace):
+            fenced_body = text[fence_start + 3 :]
+            if "\n" in fenced_body:
+                fenced_body = fenced_body.split("\n", 1)[1]
+            return fenced_body.rsplit("```", 1)[0].strip()
+        return text
+
     def generate_json(
         self,
         system_prompt,
@@ -174,14 +264,8 @@ class QwenModel:
             max_new_tokens
         )
 
-        # Remove Markdown code fences if present.
-        if response.startswith("```"):
-
-            response = response.split("\n", 1)[-1]
-
-            response = response.rsplit(
-                "```", 1
-            )[0].strip()
+        # Remove Markdown code fences if present (including brief prose preamble).
+        response = self._strip_markdown_fences(response)
 
         # Parse the JSON object.
         try:
@@ -202,13 +286,18 @@ class QwenModel:
                     f"Qwen did not return valid JSON: {response}"
                 )
 
+            candidate = response[start_index:]
             decoder = json.JSONDecoder()
             try:
-                result, _ = decoder.raw_decode(response[start_index:])
+                result, _ = decoder.raw_decode(candidate)
             except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"Qwen did not return valid JSON (incomplete or malformed root object): {response}"
-                ) from exc
+                sanitized = self._sanitize_complete_json_text(candidate)
+                try:
+                    result, _ = decoder.raw_decode(sanitized)
+                except json.JSONDecodeError as exc2:
+                    raise ValueError(
+                        f"Qwen did not return valid JSON (incomplete or malformed root object): {response}"
+                    ) from (exc2 or exc)
 
         if not isinstance(result, dict):
             raise ValueError(

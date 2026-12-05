@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -500,6 +501,7 @@ class FactForgePipeline:
 
         if progress_callback is not None:
             progress_callback(f"Researching query via {research_mode_label} & {search_mode_label}...")
+        t_research_start = time.perf_counter()
         try:
             research_output = agent.run(
                 clean_query,
@@ -563,6 +565,8 @@ class FactForgePipeline:
                 },
             )
 
+        t_research_seconds = round(time.perf_counter() - t_research_start, 3)
+
         provider = ResearchAgentProvider(research_agent=agent)
         result = self.run_orchestrated(
             research_output,
@@ -573,6 +577,14 @@ class FactForgePipeline:
             max_sources_per_claim=max_sources_per_claim,
             progress_callback=progress_callback,
         )
+
+        timings = dict(result.summary.get("stage_timings_seconds", {}))
+        timings["research_seconds"] = t_research_seconds
+        timings["end_to_end_total_seconds"] = round(
+            t_research_seconds + float(timings.get("orchestration_total_seconds", 0.0)),
+            3,
+        )
+        result.summary["stage_timings_seconds"] = timings
 
         result.mode = combined_mode
         models_used = self._describe_models_used(

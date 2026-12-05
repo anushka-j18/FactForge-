@@ -4,6 +4,11 @@ from __future__ import annotations
 import logging
 import re
 from typing import List, Optional
+from src.data.text_normalization import (
+    extract_meaningful_tokens,
+    is_substantive_quote,
+    strip_leading_navigation_lines,
+)
 from .schemas import Source, Claim
 from .llm.base import BaseLLMClient
 from .llm.local_ollama import OllamaClient
@@ -18,7 +23,7 @@ STRICT EXTRACTION RULES:
 1. ATOMIC & FACTUAL: Each claim must express exactly ONE testable fact, benchmark, or technical assertion.
 2. NO HEADERS OR METADATA: Do NOT extract titles, article subtitles, author names, navigation text, or generic intros (e.g. "A practical comparison of...").
 3. SELF-CONTAINED: Every claim must be an independent sentence. Resolve all pronouns ("it", "this", "the database", "they") into explicit nouns (e.g. "PostgreSQL", "MongoDB", "Vellore Institute of Technology") so the claim can be verified in isolation.
-4. VERBATIM GROUNDING: For each claim, you MUST provide the `exact_quote` from the raw passage that directly supports it. Do NOT paraphrase the quote.
+4. VERBATIM GROUNDING: For each claim, you MUST provide the `exact_quote` from the raw passage that directly supports it. Copy only 1-2 relevant sentences, never navigation menus, headings (like "On this page"), or entire multi-paragraph sections, and NEVER paraphrase the quote.
 5. RELEVANCE & NO FABRICATION: If the passage does not discuss the technical topic or entities in the sub-question, return an empty list `{"claims": []}`. NEVER fabricate or force a connection between unrelated text (such as theatrical/human performance or general philosophy) and the database sub-question.
 6. Output MUST be valid JSON adhering strictly to:
    {
@@ -146,10 +151,14 @@ Extract the atomic claims and exact quotes answering this sub-question as JSON:"
 
             if not exact_quote:
                 exact_quote = claim_text
+            else:
+                trimmed_quote = strip_leading_navigation_lines(exact_quote)
+                if trimmed_quote and self.verify_quote_grounding(trimmed_quote, source.raw_text):
+                    exact_quote = trimmed_quote
 
-            # Skip non-substantive label fragments (e.g. "Release date:", "Author:", "Python 3.14")
-            if len(exact_quote.strip().split()) < 3 or exact_quote.strip().endswith(":"):
-                logger.debug(f"Filtered out non-substantive label quote: '{exact_quote}'")
+            # Skip navigation text, headings, labels, and non-substantive fragments
+            if not is_substantive_quote(exact_quote):
+                logger.debug(f"Filtered out non-substantive or navigation quote: '{exact_quote}'")
                 continue
 
             # STRICT ZERO-HALLUCINATION RULE:
@@ -160,10 +169,9 @@ Extract the atomic claims and exact quotes answering this sub-question as JSON:"
                 logger.debug(f"Discarding ungrounded claim on {source.source_id}: '{claim_text}'")
                 continue
 
-            # Semantic Grounding: Quote must share meaningful words with the claim (prevents disconnected quote pairs)
-            stop_words = {"the", "and", "that", "this", "for", "with", "from", "are", "was", "were", "been", "have", "has"}
-            claim_tokens = {w.lower() for w in re.findall(r'\b[a-zA-Z]{3,}\b', claim_text)} - stop_words
-            quote_tokens = {w.lower() for w in re.findall(r'\b[a-zA-Z]{3,}\b', exact_quote)} - stop_words
+            # Semantic Grounding: Quote must share meaningful tokens/dates with the claim
+            claim_tokens = extract_meaningful_tokens(claim_text)
+            quote_tokens = extract_meaningful_tokens(exact_quote)
             if claim_tokens and quote_tokens and not (claim_tokens & quote_tokens):
                 rejected_semantic += 1
                 logger.debug(f"Discarding semantic-mismatch claim on {source.source_id}: '{claim_text}'")

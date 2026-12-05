@@ -58,6 +58,10 @@ class Claim(BaseModel):
     claim_id: str = Field(description="Unique claim ID e.g. CLM-001")
     sub_question_id: str = Field(description="ID of the sub-question this claim answers e.g. SUB-001")
     source_id: str = Field(description="Foreign key referencing Source.source_id")
+    alternate_source_ids: List[str] = Field(
+        default_factory=list,
+        description="Additional origin source IDs merged during claim deduplication"
+    )
     claim_text: str = Field(description="Self-contained, atomic factual statement with explicit entities")
     exact_quote: str = Field(description="Verbatim excerpt from Source.raw_text proving the claim")
     confidence_at_retrieval: float = Field(
