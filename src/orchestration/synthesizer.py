@@ -505,7 +505,8 @@ class ReportSynthesizer:
             if part_count > 0:
                 claims_presence_rule += (
                     f"PARTIAL SUPPORT REQUIREMENT: {part_count} claim(s) are partially_supported — "
-                    "executive_summary MUST explicitly state that claim(s)/finding(s) are partially supported "
+                    "executive_summary MUST explicitly include the phrase 'partially supported' "
+                    f"(for example: '{part_count} claim(s) are partially supported ...') "
                     "and summarize their verified finding cleanly.\n"
                 )
         else:
@@ -541,12 +542,18 @@ class ReportSynthesizer:
             )
             for sq_id in allowed_subq_ids
         }
+        exec_schema_hint = (
+            f"Concise 2-4 sentence summary explicitly using the words 'partially supported' to describe the "
+            f"{part_count} partially supported finding(s), reporting non-zero verdict counts, confidence score, and limitations."
+            if part_count > 0
+            else (
+                "Concise 2-4 sentence summary accurately stating the verified findings, "
+                "non-zero verdict counts, heuristic confidence score, and limitations."
+            )
+        )
         schema_example = json.dumps(
             {
-                "executive_summary": (
-                    "Concise 2-4 sentence summary accurately stating the verified findings, "
-                    "non-zero verdict counts, heuristic confidence score, and limitations."
-                ),
+                "executive_summary": exec_schema_hint,
                 "sub_question_summaries": narrative_subq_schema,
             },
             indent=2,
@@ -1515,12 +1522,19 @@ class ReportSynthesizer:
                     overall_label=overall_label,
                 )
             except CitationGroundingError as first_val_err:
+                part_hint = (
+                    f" Since partially_supported={int(context['status_counts'].get('partially_supported', 0))} > 0, "
+                    "start executive_summary with a clear sentence using the exact words 'partially supported' "
+                    "(e.g., '<N> claim(s) are partially supported...')."
+                    if int(context["status_counts"].get("partially_supported", 0)) > 0
+                    else ""
+                )
                 retry_prompt = (
                     f"{user_prompt}\n\n"
                     f"PREVIOUS SYNTHESIS VALIDATION ERROR:\n{first_val_err}\n"
                     "CORRECTION REQUIRED: Rewrite executive_summary and sub_question_summaries so they strictly "
                     "satisfy EVERY status count and rule above (do NOT say zero/no verified claims exist when "
-                    "claims exist, and explicitly acknowledge partially supported findings when partially_supported > 0)."
+                    f"claims exist).{part_hint}"
                 )
                 retry_json = _invoke_qwen(retry_prompt)
                 return self._validate_and_build_qwen_report(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any, Dict, List, Literal, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import ValidationError
 
@@ -79,7 +80,24 @@ class RetryRouter:
 
     @staticmethod
     def normalize_url(url: str) -> str:
-        return url.strip().rstrip("/").casefold()
+        stripped = (url or "").strip()
+        if not stripped:
+            return ""
+        try:
+            parts = urlsplit(stripped)
+        except ValueError:
+            return stripped.split("#", 1)[0].rstrip("/").casefold()
+        if not parts.scheme and not parts.netloc:
+            return stripped.split("#", 1)[0].rstrip("/").casefold()
+        return urlunsplit(
+            (
+                parts.scheme.casefold(),
+                parts.netloc.casefold(),
+                parts.path.rstrip("/"),
+                parts.query,
+                "",
+            )
+        )
 
     @staticmethod
     def compute_effective_status(

@@ -328,20 +328,31 @@ class ResearchAgent:
         reason: Literal["contradiction", "hallucination"],
         claim: Optional[Claim] = None,
         sub_question: Optional[str] = None,
-        original_query: Optional[str] = None
+        original_query: Optional[str] = None,
+        exclude_urls: Optional[List[str]] = None,
     ) -> ResearchAgentOutput:
         """Executes self-correction retry and returns a complete ResearchAgentOutput with Sources and Claims.
 
         Intended for Track 3 (Anushka) and Track 2 (Sanjana) so retry verification receives both
         the newly scraped Source records (raw_text) and the extracted Claim records.
         """
+        re_kwargs: Dict[str, Any] = {
+            "claim_id": claim_id,
+            "reason": reason,
+            "claim": claim,
+            "sub_question": sub_question,
+        }
+        try:
+            sig = inspect.signature(self.re_research_handler.re_research_with_sources)
+            if "exclude_urls" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                re_kwargs["exclude_urls"] = exclude_urls
+        except (TypeError, ValueError):
+            pass
+
         sources, claims, query_used, resolved_sq, attempt_num, cap_reached = (
-            self.re_research_handler.re_research_with_sources(
-                claim_id=claim_id,
-                reason=reason,
-                claim=claim,
-                sub_question=sub_question
-            )
+            self.re_research_handler.re_research_with_sources(**re_kwargs)
         )
 
         target_sq_id = "SUB-001"
@@ -372,6 +383,9 @@ class ResearchAgent:
                 "total_sub_questions": len(sub_questions),
                 "total_sources": len(sources),
                 "total_claims": len(claims),
+                "duplicate_urls_filtered": int(
+                    getattr(self.re_research_handler, "last_duplicate_urls_filtered", 0) or 0
+                ),
                 "engine": "FactForge ResearchAgent (Re-Research)",
                 "generated_at": datetime.now(timezone.utc).isoformat()
             }

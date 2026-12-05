@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -94,13 +95,22 @@ class ResearchAgentProvider:
         sub_question_arg = request.question_text.strip() or None
 
         try:
-            agent_output = self.agent.re_research_output(
-                claim_id=request.claim_id,
-                reason=request.reason.value,  # type: ignore[arg-type]
-                claim=claim_arg,
-                sub_question=sub_question_arg,
-                original_query=request.original_query,
-            )
+            call_kwargs: Dict[str, Any] = {
+                "claim_id": request.claim_id,
+                "reason": request.reason.value,  # type: ignore[arg-type]
+                "claim": claim_arg,
+                "sub_question": sub_question_arg,
+                "original_query": request.original_query,
+            }
+            try:
+                sig = inspect.signature(self.agent.re_research_output)
+                if "exclude_urls" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    call_kwargs["exclude_urls"] = list(request.existing_urls)
+            except (TypeError, ValueError):
+                pass
+            agent_output = self.agent.re_research_output(**call_kwargs)
         except (httpx.HTTPError, OSError, TimeoutError, ConnectionError, RuntimeError) as exc:
             return ResearchProviderOutput(
                 sources=[],
@@ -123,7 +133,7 @@ class ResearchAgentProvider:
         filtered_sources: List[Dict[str, Any]] = []
         remapped_ids: Dict[str, str] = {}
         accepted_original_ids: set[str] = set()
-        duplicate_url_count = 0
+        duplicate_url_count = int(agent_output.metadata.get("duplicate_urls_filtered", 0) or 0)
         remapped_count = 0
         remap_counter = 1
 
@@ -171,13 +181,13 @@ class ResearchAgentProvider:
                 f"ResearchAgent internal retry cap reached for claim '{request.claim_id}'; "
                 "no additional sources retrieved."
             )
-        elif not agent_output.sources:
-            note = f"No new sources were found for claim '{request.claim_id}'."
         elif not filtered_sources and duplicate_url_count > 0:
             note = (
                 f"All {duplicate_url_count} retrieved source(s) matched existing URLs "
                 "and were filtered as duplicates."
             )
+        elif not agent_output.sources:
+            note = f"No new sources were found for claim '{request.claim_id}'."
         else:
             note = (
                 f"Retrieved {len(filtered_sources)} new source(s) "

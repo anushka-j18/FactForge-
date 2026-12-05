@@ -211,10 +211,24 @@ class ConfidenceScorer:
                 f"{n_unrel} INSUFFICIENT_EVIDENCE/unrelated source(s) excluded from corroboration and authority calculations."
             )
 
-        # Extract normalized domains from supporting sources
+        # Exclude explicitly non-independent duplicate sources when multiple supporting sources exist
+        flagged_non_indep = [
+            src for src in sup_list if src.get("is_independent", True) is False
+        ]
+        if len(flagged_non_indep) > 0 and len(sup_list) > len(flagged_non_indep):
+            independent_sup_list = [
+                src for src in sup_list if src.get("is_independent", True) is not False
+            ]
+            notes.append(
+                "Non-independent duplicate supporting source(s) excluded from independent corroboration counts."
+            )
+        else:
+            independent_sup_list = list(sup_list)
+
+        # Extract normalized domains from independent supporting sources
         known_supporting_domains: List[str] = []
         missing_domain_count = 0
-        for src in sup_list:
+        for src in independent_sup_list:
             sid = str(src.get("source_id", "UNKNOWN"))
             raw_dom = src.get("domain")
             if isinstance(raw_dom, str) and raw_dom.strip():
@@ -227,13 +241,13 @@ class ConfidenceScorer:
                 missing_metadata_fields.append(f"{sid}.domain")
 
         unique_domains = sorted(set(known_supporting_domains))
-        if n_sup > 1 and len(unique_domains) < len(known_supporting_domains):
+        if len(independent_sup_list) > 1 and len(unique_domains) < len(known_supporting_domains):
             notes.append(
                 "Multiple supporting sources share the same domain and are counted once for independent corroboration."
             )
 
         # 1. Source Agreement (A, 0.40) - deduplicated by independent domain
-        if n_sup == 0:
+        if len(independent_sup_list) == 0:
             eff_sup = 0
             agreement = 0.0
         else:
@@ -247,8 +261,10 @@ class ConfidenceScorer:
             else:
                 agreement = base_agree
 
+        n_corrob_sup = len(independent_sup_list)
+
         # 2. Independent Diversity (D, 0.20)
-        if n_sup == 0:
+        if n_corrob_sup == 0:
             diversity = 0.0
         elif not unique_domains:
             diversity = self.NEUTRAL_FALLBACK
@@ -264,28 +280,28 @@ class ConfidenceScorer:
                 diversity = 1.00
 
         # 3. Source Authority Heuristic (U, 0.20)
-        if n_sup == 0:
+        if n_corrob_sup == 0:
             authority = 0.0
         else:
             auth_scores: List[float] = []
-            for src in sup_list:
+            for src in independent_sup_list:
                 raw_dom = src.get("domain")
                 if isinstance(raw_dom, str) and raw_dom.strip():
                     auth_scores.append(self._authority_heuristic(raw_dom))
                 else:
                     auth_scores.append(self.NEUTRAL_FALLBACK)
-            authority = sum(auth_scores) / n_sup
+            authority = sum(auth_scores) / n_corrob_sup
             if missing_domain_count > 0:
                 fallback_parameters.append("source_authority_heuristic")
-                fallback_weight += self.WEIGHT_AUTHORITY * (missing_domain_count / n_sup)
+                fallback_weight += self.WEIGHT_AUTHORITY * (missing_domain_count / n_corrob_sup)
 
         # 4. Source Recency (R, 0.10)
-        if n_sup == 0:
+        if n_corrob_sup == 0:
             recency = 0.0
         else:
             recency_scores: List[float] = []
             missing_recency = 0
-            for src in sup_list:
+            for src in independent_sup_list:
                 sid = str(src.get("source_id", "UNKNOWN"))
                 parsed = self._parse_date(src.get("published_date"))
                 if parsed is not None:
@@ -294,10 +310,10 @@ class ConfidenceScorer:
                     missing_recency += 1
                     missing_metadata_fields.append(f"{sid}.published_date")
                     recency_scores.append(self.NEUTRAL_FALLBACK)
-            recency = sum(recency_scores) / n_sup
+            recency = sum(recency_scores) / n_corrob_sup
             if missing_recency > 0:
                 fallback_parameters.append("recency")
-                fallback_weight += self.WEIGHT_RECENCY * (missing_recency / n_sup)
+                fallback_weight += self.WEIGHT_RECENCY * (missing_recency / n_corrob_sup)
 
         # 5. Retrieval Confidence Signal (Q, 0.10)
         raw_ret = claim.get("confidence_at_retrieval")

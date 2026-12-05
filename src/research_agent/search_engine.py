@@ -4,7 +4,7 @@ from __future__ import annotations
 import inspect
 import logging
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urlunparse
 
@@ -383,14 +383,22 @@ class DuckDuckGoSearcher:
         sub_question: str,
         n: int = 5,
         start_index: int = 1,
-        sub_question_id: Optional[str] = None
+        sub_question_id: Optional[str] = None,
+        exclude_urls: Optional[Iterable[str]] = None,
     ) -> List[Source]:
         """Searches DuckDuckGo for the sub_question, scrapes clean text, and returns structured Sources."""
         search_keywords = self.clean_search_query(sub_question)
         logger.info(f"Searching web for sub-question: '{sub_question}' (keywords: '{search_keywords}', target: {n})")
 
-        # Request at least 10 candidates so diversity and broken-link filtering always have backups
-        raw_results = self.search_query(search_keywords, max_results=max(10, n * 4))
+        excluded_norm_urls: Set[str] = {
+            normalize_url(u)
+            for u in (exclude_urls or ())
+            if isinstance(u, str) and u.strip()
+        }
+
+        # Request extra candidates when excluding known URLs so target n can still reach unseen pages
+        min_fetch = max(10, n * 4 + len(excluded_norm_urls))
+        raw_results = self.search_query(search_keywords, max_results=min_fetch)
         if not raw_results:
             logger.warning(f"No search results returned for: {sub_question}")
             return []
@@ -405,6 +413,10 @@ class DuckDuckGoSearcher:
             snippet_title = candidate.get("title", "")
             domain = self.scraper.extract_domain(url)
             cache_key = normalize_url(url) or url
+
+            if excluded_norm_urls and cache_key in excluded_norm_urls:
+                logger.debug(f"Skipping already-evaluated URL during search_and_scrape: {url}")
+                continue
 
             if cache_key in self._scrape_cache:
                 title, raw_text, published_date = self._scrape_cache[cache_key]

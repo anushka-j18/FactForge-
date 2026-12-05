@@ -224,6 +224,124 @@ class FactForgeOrchestrator:
             return ExhaustionReason.NO_USABLE_NEW_SOURCES
         return ExhaustionReason.UNRESOLVED_AFTER_NEW_EVIDENCE
 
+    def _reconcile_retry_sources_for_claim(
+        self,
+        *,
+        claim_id: str,
+        claim_evidence: Dict[str, List[Any]],
+        retry_history: List[RetryResult],
+        source_metadata: Dict[str, Dict[str, Any]],
+        canonical_source_by_url: Dict[str, str],
+        independent_sources: List[Dict[str, Any]],
+        independent_id_set: set[str],
+    ) -> Dict[str, str]:
+        """
+        Canonicalize any retry-discovered URL already tracked in `source_metadata` so identical
+        URLs never create duplicate citation/metadata records, and compute authoritative
+        `is_independent` metadata for genuinely new retry sources.
+        """
+        alias_map: Dict[str, str] = {}
+
+        for bucket in ("supporting_sources", "contradicting_sources", "unrelated_sources"):
+            deduped_bucket: List[Dict[str, Any]] = []
+            seen_bucket_ids: set[str] = set()
+            for src in claim_evidence.get(bucket, []):
+                if not isinstance(src, dict):
+                    continue
+                sid = str(src.get("source_id", "")).strip()
+                if not sid:
+                    continue
+
+                target_sid = alias_map.get(sid, sid)
+                if target_sid in source_metadata:
+                    canon_src = deepcopy(source_metadata[target_sid])
+                else:
+                    norm_u = RetryRouter.normalize_url(str(src.get("url", "")))
+                    if norm_u and norm_u in canonical_source_by_url:
+                        target_sid = canonical_source_by_url[norm_u]
+                        alias_map[sid] = target_sid
+                        canon_src = deepcopy(source_metadata[target_sid])
+                    else:
+                        canon_src = deepcopy(src)
+                        check_pool = list(independent_sources) + [canon_src]
+                        checked = self.verifier.filter_independent_sources(
+                            check_pool, threshold=self.similarity_threshold
+                        )
+                        is_indep = sid in {
+                            str(item.get("source_id", "")) for item in checked
+                        }
+                        canon_src["is_independent"] = is_indep
+                        source_metadata[sid] = canon_src
+                        if norm_u:
+                            canonical_source_by_url[norm_u] = sid
+                        if is_indep:
+                            independent_sources.append(deepcopy(canon_src))
+                            independent_id_set.add(sid)
+                        target_sid = sid
+
+                if target_sid not in seen_bucket_ids:
+                    seen_bucket_ids.add(target_sid)
+                    deduped_bucket.append(canon_src)
+            claim_evidence[bucket] = deduped_bucket
+
+        if alias_map:
+            for ev in claim_evidence.get("verified_evidence", []):
+                if isinstance(ev, dict):
+                    ev_sid = str(ev.get("source_id", "")).strip()
+                    if ev_sid in alias_map:
+                        ev["source_id"] = alias_map[ev_sid]
+
+            for err in claim_evidence.get("evaluation_errors", []):
+                if isinstance(err, dict):
+                    err_sid = str(err.get("source_id", "") or "").strip()
+                    if err_sid in alias_map:
+                        err["source_id"] = alias_map[err_sid]
+
+            for item in retry_history:
+                for attr in (
+                    "added_supporting_sources",
+                    "added_contradicting_sources",
+                    "added_unrelated_sources",
+                ):
+                    raw_list = getattr(item, attr, [])
+                    remapped: List[str] = []
+                    for s in raw_list:
+                        mapped = alias_map.get(s, s)
+                        if mapped not in remapped:
+                            remapped.append(mapped)
+                    setattr(item, attr, remapped)
+
+        return alias_map
+
+    def _rewrite_transition_source_aliases(
+        self, claim_id: str, alias_map: Dict[str, str]
+    ) -> None:
+        """Keep transition_log source-ID metadata consistent with canonicalized retry source IDs."""
+        seen_loggers = {id(self.logger): self.logger}
+        sm_logger = getattr(self.state_machine, "logger", None)
+        if sm_logger is not None:
+            seen_loggers[id(sm_logger)] = sm_logger
+
+        for lg in seen_loggers.values():
+            for record in lg.get_history(claim_id=claim_id):
+                meta = record.metadata
+                if not isinstance(meta, dict):
+                    continue
+                for key in (
+                    "net_new_source_ids",
+                    "supporting_sources",
+                    "contradicting_sources",
+                    "unrelated_sources",
+                ):
+                    vals = meta.get(key)
+                    if isinstance(vals, list):
+                        new_vals: List[Any] = []
+                        for v in vals:
+                            mapped = alias_map.get(v, v) if isinstance(v, str) else v
+                            if mapped not in new_vals:
+                                new_vals.append(mapped)
+                        meta[key] = new_vals
+
     @staticmethod
     def _build_resolution_summary(
         *,
@@ -397,9 +515,29 @@ class FactForgeOrchestrator:
             str(src["source_id"]): deepcopy(src) for src in sources
         }
 
-        independent_sources = self.verifier.filter_independent_sources(
-            sources, threshold=self.similarity_threshold
+        initial_independent_sources = list(
+            self.verifier.filter_independent_sources(
+                sources, threshold=self.similarity_threshold
+            )
         )
+        independent_sources = list(initial_independent_sources)
+        independent_id_set: set[str] = {
+            str(s.get("source_id", "")) for s in initial_independent_sources if s.get("source_id")
+        }
+        for sid, meta in source_metadata.items():
+            meta["is_independent"] = sid in independent_id_set
+
+        # Canonical URL registry across the run (preferring independent sources per URL)
+        canonical_source_by_url: Dict[str, str] = {}
+        for sid, meta in source_metadata.items():
+            norm_u = RetryRouter.normalize_url(str(meta.get("url", "")))
+            if not norm_u:
+                continue
+            existing_canon = canonical_source_by_url.get(norm_u)
+            if existing_canon is None or (
+                sid in independent_id_set and existing_canon not in independent_id_set
+            ):
+                canonical_source_by_url[norm_u] = sid
         t_val_end = time.perf_counter()
         t_ver_start = t_val_end
         self._emit_progress(
@@ -456,18 +594,18 @@ class FactForgeOrchestrator:
                 "supported", "partially_supported", "contradicted", "unsupported", "failed"
             ] = "unsupported"
 
-            candidate_sources = list(independent_sources)
+            candidate_sources = list(initial_independent_sources)
             if (
                 callable(getattr(self.verifier, "filter_relevant_sources", None))
                 and self.max_sources_per_claim is not None
                 and (
-                    len(independent_sources) > 3
-                    or len(independent_sources) > self.max_sources_per_claim
+                    len(initial_independent_sources) > 3
+                    or len(initial_independent_sources) > self.max_sources_per_claim
                 )
             ):
                 candidate_sources = self.verifier.filter_relevant_sources(
                     claim,
-                    independent_sources,
+                    initial_independent_sources,
                     max_sources=self.max_sources_per_claim,
                     min_similarity=self.min_source_relevance,
                 )
@@ -475,7 +613,7 @@ class FactForgeOrchestrator:
             # Step 3: Initial verification
             self._emit_progress(
                 f"Verifying claim {claim_idx}/{total_claims_count} ({cid}) against "
-                f"{len(candidate_sources)}/{len(independent_sources)} relevant source(s)"
+                f"{len(candidate_sources)}/{len(initial_independent_sources)} relevant source(s)"
             )
             self._record_transition(
                 claim_id=cid,
@@ -550,7 +688,7 @@ class FactForgeOrchestrator:
                     "supporting_sources": claim_evidence["supporting_sources"],
                     "contradicting_sources": claim_evidence["contradicting_sources"],
                     "unrelated_sources": claim_evidence["unrelated_sources"],
-                    "independent_sources_count": len(independent_sources),
+                    "independent_sources_count": len(initial_independent_sources),
                 }
                 verifier_raw_status = self.verifier.assign_verification_status(cross_check)
                 effective_status = RetryRouter.compute_effective_status(
@@ -642,12 +780,18 @@ class FactForgeOrchestrator:
                             metadata={"max_retries": self.state_machine.max_retries},
                         )
 
-                    # Register any net-new sources into shared source_metadata for synthesis & scoring
-                    for bucket in ("supporting_sources", "contradicting_sources", "unrelated_sources"):
-                        for src in claim_evidence[bucket]:
-                            sid = str(src.get("source_id", "")).strip()
-                            if sid and sid not in source_metadata:
-                                source_metadata[sid] = deepcopy(src)
+                    # Canonicalize duplicate retry URLs and update authoritative independence metadata
+                    alias_map = self._reconcile_retry_sources_for_claim(
+                        claim_id=cid,
+                        claim_evidence=claim_evidence,
+                        retry_history=retry_history,
+                        source_metadata=source_metadata,
+                        canonical_source_by_url=canonical_source_by_url,
+                        independent_sources=independent_sources,
+                        independent_id_set=independent_id_set,
+                    )
+                    if alias_map:
+                        self._rewrite_transition_source_aliases(cid, alias_map)
 
                     if not fatal_failure:
                         effective_status = RetryRouter.compute_effective_status(
@@ -790,7 +934,9 @@ class FactForgeOrchestrator:
             )
         )
 
-        independent_id_set = {str(s.get("source_id", "")) for s in independent_sources}
+        for sid, meta in source_metadata.items():
+            meta["is_independent"] = sid in independent_id_set
+
         sanitized_sources_meta = [
             {
                 "source_id": str(src.get("source_id", "")),
@@ -837,7 +983,7 @@ class FactForgeOrchestrator:
             mode=self.mode,
             original_query=original_query,
             validation=validation,
-            total_sources=len(sources),
+            total_sources=len(source_metadata),
             independent_sources_count=len(independent_sources),
             independent_source_ids=[str(s["source_id"]) for s in independent_sources],
             claims=claim_results,

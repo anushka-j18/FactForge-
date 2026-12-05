@@ -12,10 +12,11 @@ Rules from FactForge Rubric (Page 4):
 """
 
 from __future__ import annotations
+import inspect
 import logging
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Iterable, List, Literal, Optional, Set, Tuple
 from .schemas import Claim, Source
-from .search_engine import DuckDuckGoSearcher
+from .search_engine import DuckDuckGoSearcher, normalize_url
 from .claim_extractor import ClaimExtractor
 from .llm.base import BaseLLMClient
 
@@ -42,6 +43,7 @@ class ReResearchHandler:
         # Monotonic ID counters for retry runs so SRC/CLM IDs never collide with initial or prior retries
         self._next_retry_source_idx: int = 900
         self._next_retry_claim_idx: int = 900
+        self.last_duplicate_urls_filtered: int = 0
 
     def sync_counters(self, min_source_idx: int, min_claim_idx: int) -> None:
         """Advances retry ID counters past any already-issued initial source/claim IDs."""
@@ -94,7 +96,8 @@ class ReResearchHandler:
         claim_id: str,
         reason: Literal["contradiction", "hallucination"],
         claim: Optional[Claim] = None,
-        sub_question: Optional[str] = None
+        sub_question: Optional[str] = None,
+        exclude_urls: Optional[Iterable[str]] = None,
     ) -> Tuple[List[Source], List[Claim], str, str, int, bool]:
         """Executes self-correction retry and returns both newly fetched Sources and extracted Claims.
 
@@ -138,7 +141,13 @@ class ReResearchHandler:
             logger.error(f"Unknown re-research reason: '{reason}'. Expected 'hallucination' or 'contradiction'.")
             return [], [], "", target_sq, attempt_num, False
 
-        sources, claims, query_used = self._run_retry_branch(claim_id, target_claim, target_sq, reason)
+        sources, claims, query_used = self._run_retry_branch(
+            claim_id,
+            target_claim,
+            target_sq,
+            reason,
+            exclude_urls=exclude_urls,
+        )
         return sources, claims, query_used, target_sq, attempt_num, False
 
     def _run_retry_branch(
@@ -146,9 +155,11 @@ class ReResearchHandler:
         claim_id: str,
         claim: Claim,
         sub_question: str,
-        reason: Literal["contradiction", "hallucination"]
+        reason: Literal["contradiction", "hallucination"],
+        exclude_urls: Optional[Iterable[str]] = None,
     ) -> Tuple[List[Source], List[Claim], str]:
         """Shared retry execution for both hallucination recovery and contradiction tie-breaking."""
+        self.last_duplicate_urls_filtered = 0
         if reason == "hallucination":
             logger.info(f"Hallucination detected for {claim_id}. Discarding original claim and re-running from scratch.")
             query_used = self.formulate_broader_query(sub_question)
@@ -158,24 +169,44 @@ class ReResearchHandler:
             query_used = self.formulate_adversarial_query(claim.claim_text, sub_question)
             target_n = 2
 
+        excluded_norm_urls: Set[str] = {
+            normalize_url(u)
+            for u in (exclude_urls or ())
+            if isinstance(u, str) and u.strip()
+        }
+
         logger.info(f"Formulated {reason} search query: '{query_used}'")
-        retrieved_sources = self.searcher.search_and_scrape(
-            sub_question=query_used,
-            n=target_n,
-            start_index=self._next_retry_source_idx
-        )
+        search_kwargs = {
+            "sub_question": query_used,
+            "n": target_n,
+            "start_index": self._next_retry_source_idx,
+        }
+        try:
+            sig = inspect.signature(self.searcher.search_and_scrape)
+            if "exclude_urls" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                search_kwargs["exclude_urls"] = excluded_norm_urls
+        except (TypeError, ValueError):
+            pass
+
+        retrieved_sources = self.searcher.search_and_scrape(**search_kwargs)
         if not retrieved_sources:
             logger.warning(f"No sources retrieved for {reason} query: {query_used}")
             return [], [], query_used
 
         unique_sources: List[Source] = []
-        seen_urls: set[str] = set()
+        seen_urls: set[str] = set(excluded_norm_urls)
         seen_source_ids: set[str] = set()
+        filtered_dups = 0
 
         for src in retrieved_sources:
-            if src.url in seen_urls:
+            url_key = normalize_url(src.url) or src.url
+            if url_key in seen_urls:
+                if url_key in excluded_norm_urls:
+                    filtered_dups += 1
                 continue
-            seen_urls.add(src.url)
+            seen_urls.add(url_key)
 
             if not src.sub_question_id:
                 src.sub_question_id = claim.sub_question_id
@@ -186,6 +217,7 @@ class ReResearchHandler:
             self._next_retry_source_idx += 1
             unique_sources.append(src)
 
+        self.last_duplicate_urls_filtered = filtered_dups
         extracted_claims: List[Claim] = []
         for src in unique_sources:
             claims_for_src = self.extractor.extract(
