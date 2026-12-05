@@ -58,7 +58,7 @@ class ClaimVerifier:
     9. Distinguish partial support from complete support.
     10. Explain your decision using ONLY the supplied source evidence.
     11. Keep "reasoning" concise (1-2 sentences) and keep "evidence_quote" to 1-2 concise verbatim sentences directly supporting or contradicting the claim.
-    12. NEVER quote navigation labels, menus, headings (such as "On this page" or "Table of contents"), or dump whole paragraphs in "evidence_quote".
+    12. NEVER quote navigation menus, sidebar labels, or table-of-contents text (such as "On this page" or "Table of contents"), or dump whole paragraphs in "evidence_quote"; concise factual lines or datelines (such as release dates) ARE allowed when directly relevant.
 
     Return ONLY the required JSON object (no surrounding prose):
 
@@ -71,7 +71,176 @@ class ClaimVerifier:
 
     _VERIFICATION_MAX_NEW_TOKENS = 240
     _MAX_PROMPT_EVIDENCE_CHARS = 2400
+    _LEAD_RESERVE_CHARS = 600
+    _MAX_BLOCK_CHARS = 650
 
+    @classmethod
+    def _split_oversized_block(cls, text: str, max_block_chars: int = _MAX_BLOCK_CHARS) -> List[str]:
+        """Split a long single-line/paragraph block on sentence or word boundaries without rewriting text."""
+        if len(text) <= max_block_chars:
+            return [text]
+
+        chunks: List[str] = []
+        sentence_parts = re.split(r"(?<=[.!?])\s+", text)
+        current = ""
+        for part in sentence_parts:
+            if not part:
+                continue
+            if len(part) > max_block_chars:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                # Split oversized sentence cleanly on whitespace boundaries
+                pos = 0
+                n = len(part)
+                while pos < n:
+                    end = min(n, pos + max_block_chars)
+                    if end < n:
+                        space_idx = part.rfind(" ", pos + (max_block_chars // 2), end)
+                        if space_idx > pos:
+                            end = space_idx
+                    piece = part[pos:end].strip()
+                    if piece:
+                        chunks.append(piece)
+                    pos = end
+                    while pos < n and part[pos].isspace():
+                        pos += 1
+                continue
+
+            candidate = f"{current} {part}".strip() if current else part
+            if len(candidate) <= max_block_chars:
+                current = candidate
+            else:
+                if current:
+                    chunks.append(current)
+                current = part
+        if current:
+            chunks.append(current)
+        return chunks or [text[:max_block_chars]]
+
+    @classmethod
+    def _select_focused_evidence_windows(
+        cls,
+        claim_text: str,
+        evidence_text: str,
+        *,
+        max_chars: int = _MAX_PROMPT_EVIDENCE_CHARS,
+    ) -> str:
+        """
+        Select claim-relevant contiguous passage windows from long sources while
+        preserving the opening document lead and neighboring context for short
+        date/header blocks, staying strictly within max_chars.
+        """
+        text = (evidence_text or "").strip()
+        if len(text) <= max_chars:
+            return text
+
+        claim_tokens = extract_meaningful_tokens(claim_text)
+        claim_nums = set(extract_numbers_and_dates(claim_text))
+
+        lines = text.splitlines()
+        blocks: List[str] = []
+        current_lines: List[str] = []
+        current_len = 0
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                if current_lines:
+                    blocks.append("\n".join(current_lines))
+                    current_lines = []
+                    current_len = 0
+                continue
+            if len(stripped) > cls._MAX_BLOCK_CHARS:
+                if current_lines:
+                    blocks.append("\n".join(current_lines))
+                    current_lines = []
+                    current_len = 0
+                blocks.extend(cls._split_oversized_block(stripped, cls._MAX_BLOCK_CHARS))
+                continue
+            if current_len + len(stripped) + 1 > cls._MAX_BLOCK_CHARS and current_lines:
+                blocks.append("\n".join(current_lines))
+                current_lines = [line]
+                current_len = len(line)
+            else:
+                current_lines.append(line)
+                current_len += len(line) + 1
+        if current_lines:
+            blocks.append("\n".join(current_lines))
+
+        if len(blocks) <= 1:
+            return text[:max_chars]
+
+        scored: List[Tuple[float, int, str]] = []
+        for idx, block in enumerate(blocks):
+            if not is_substantive_quote(block) and not extract_numbers_and_dates(block):
+                scored.append((-1.0, idx, block))
+                continue
+            block_tokens = extract_meaningful_tokens(block)
+            block_nums = set(extract_numbers_and_dates(block))
+            token_overlap = len(claim_tokens & block_tokens) / max(1, len(claim_tokens))
+            num_overlap = len(claim_nums & block_nums)
+            score = token_overlap + (0.5 * num_overlap)
+            scored.append((score, idx, block))
+
+        def _render_indices(indices: Set[int]) -> str:
+            ordered = sorted(indices)
+            parts: List[str] = []
+            prev: Optional[int] = None
+            for idx in ordered:
+                if prev is not None:
+                    parts.append("\n" if idx == prev + 1 else "\n...\n")
+                parts.append(blocks[idx])
+                prev = idx
+            return "".join(parts)
+
+        selected_indices: Set[int] = set()
+        lead_cap = min(cls._LEAD_RESERVE_CHARS, max_chars)
+
+        # Step 1: Always preserve the opening document lead (~500-600 chars) first
+        for idx, block in enumerate(blocks):
+            if idx == 0 and len(blocks) > 1 and scored[idx][0] < 0:
+                # Skip a pure navigation line like "On this page" at line 0 if lead blocks follow
+                continue
+            tentative = set(selected_indices) | {idx}
+            rendered = _render_indices(tentative)
+            if len(rendered) <= lead_cap or not selected_indices:
+                if len(rendered) <= max_chars:
+                    selected_indices = tentative
+                if len(rendered) >= min(500, lead_cap):
+                    break
+            else:
+                break
+
+        if not selected_indices:
+            selected_indices.add(0)
+
+        # Step 2: Pack highest-scoring blocks plus adjacent entity/header neighbors
+        ranked = sorted(scored, key=lambda row: (row[0], -row[1]), reverse=True)
+        for score, idx, block in ranked:
+            if score < 0:
+                continue
+            candidates_to_add = [idx]
+            is_short_date_or_header = (
+                score > 0
+                and (len(block) <= 160 or len(extract_meaningful_tokens(block)) <= 4)
+            )
+            if is_short_date_or_header:
+                if idx - 1 >= 0 and scored[idx - 1][0] >= 0:
+                    candidates_to_add.append(idx - 1)
+                if idx + 1 < len(blocks) and scored[idx + 1][0] >= 0:
+                    candidates_to_add.append(idx + 1)
+
+            for cand_idx in candidates_to_add:
+                if cand_idx in selected_indices:
+                    continue
+                tentative = selected_indices | {cand_idx}
+                if len(_render_indices(tentative)) <= max_chars:
+                    selected_indices = tentative
+
+        excerpt = _render_indices(selected_indices)
+        if len(excerpt) > max_chars:
+            return excerpt[:max_chars]
+        return excerpt
     def __init__(self, qwen_model, similarity_model_name: str = "all-MiniLM-L6-v2"):
         """
         Accepts an already-loaded QwenModel instance and initializes the independence filter.
@@ -98,77 +267,6 @@ class ClaimVerifier:
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
 
-    @staticmethod
-    def _select_focused_evidence_windows(
-        claim_text: str,
-        evidence_text: str,
-        *,
-        max_chars: int = _MAX_PROMPT_EVIDENCE_CHARS,
-    ) -> str:
-        """Select claim-relevant contiguous passage windows from long sources for prompt efficiency."""
-        text = (evidence_text or "").strip()
-        if len(text) <= max_chars:
-            return text
-
-        claim_tokens = extract_meaningful_tokens(claim_text)
-        claim_nums = set(extract_numbers_and_dates(claim_text))
-
-        lines = text.splitlines()
-        blocks: List[str] = []
-        current_lines: List[str] = []
-        current_len = 0
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                if current_lines:
-                    blocks.append("\n".join(current_lines))
-                    current_lines = []
-                    current_len = 0
-                continue
-            # Split oversized single blocks at ~650 chars
-            if current_len + len(stripped) + 1 > 650 and current_lines:
-                blocks.append("\n".join(current_lines))
-                current_lines = [line]
-                current_len = len(line)
-            else:
-                current_lines.append(line)
-                current_len += len(line) + 1
-        if current_lines:
-            blocks.append("\n".join(current_lines))
-
-        if len(blocks) <= 1:
-            return text[:max_chars]
-
-        scored: List[Tuple[float, int, str]] = []
-        for idx, block in enumerate(blocks):
-            if not is_substantive_quote(block) and not extract_numbers_and_dates(block):
-                scored.append((-1.0, idx, block))
-                continue
-            block_tokens = extract_meaningful_tokens(block)
-            block_nums = set(extract_numbers_and_dates(block))
-            token_overlap = len(claim_tokens & block_tokens) / max(1, len(claim_tokens))
-            num_overlap = len(claim_nums & block_nums)
-            score = token_overlap + (0.5 * num_overlap)
-            scored.append((score, idx, block))
-
-        ranked = sorted(scored, key=lambda row: (row[0], -row[1]), reverse=True)
-        selected_indices: List[int] = []
-        used_chars = 0
-        for score, idx, block in ranked:
-            if score < 0 and selected_indices:
-                continue
-            needed = len(block) + (5 if selected_indices else 0)
-            if used_chars + needed <= max_chars:
-                selected_indices.append(idx)
-                used_chars += needed
-            elif not selected_indices:
-                selected_indices.append(idx)
-                break
-
-        selected_indices.sort()
-        excerpt = "\n...\n".join(blocks[i] for i in selected_indices)
-        return excerpt[:max_chars] if len(excerpt) > max_chars else excerpt
-
     def _quote_similarity(self, claim_text: str, evidence_quote: str) -> Optional[float]:
         encode_fn = getattr(self.independence_filter, "_encode_texts", None)
         if not callable(encode_fn):
@@ -191,7 +289,13 @@ class ClaimVerifier:
         """
         return re.sub(r"\s+", " ", str(text)).strip().casefold()
 
-    def verify(self, claim_text: str, evidence_text: str, original_quote: Optional[str] = None) -> Dict[str, Any]:
+    def verify(
+        self,
+        claim_text: str,
+        evidence_text: str,
+        original_quote: Optional[str] = None,
+        source_title: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Verifies a single claim against a single evidence passage.
         """
@@ -207,7 +311,11 @@ class ClaimVerifier:
             }
 
         norm_claim = self.normalize_text(claim_text)
-        norm_ev_hash = hashlib.sha256(self.normalize_text(evidence_text).encode("utf-8")).hexdigest()
+        clean_title = source_title.strip() if isinstance(source_title, str) and source_title.strip() else ""
+        ev_key_material = self.normalize_text(evidence_text)
+        if clean_title:
+            ev_key_material = f"{ev_key_material}\n[title:{self.normalize_text(clean_title)}]"
+        norm_ev_hash = hashlib.sha256(ev_key_material.encode("utf-8")).hexdigest()
         cache_key = (self._model_cache_id(), norm_claim, norm_ev_hash)
         if cache_key in self._verification_cache:
             self.cache_hits += 1
@@ -216,8 +324,13 @@ class ClaimVerifier:
         self.cache_misses += 1
 
         focused_evidence = self._select_focused_evidence_windows(claim_text, evidence_text)
+        title_block = (
+            f"        SOURCE TITLE (context only; quote must come from SOURCE EVIDENCE below):\n        {clean_title}\n\n"
+            if clean_title
+            else ""
+        )
         user_prompt = f"""
-        CLAIM:
+{title_block}        CLAIM:
         {claim_text}
 
         SOURCE EVIDENCE:
@@ -300,8 +413,9 @@ class ClaimVerifier:
         """
         claim_text = claim.get("claim_text", claim.get("text", ""))
         evidence_text = source.get("raw_text", source.get("passage", ""))
+        source_title = source.get("title")
 
-        res = self.verify(claim_text, evidence_text)
+        res = self.verify(claim_text, evidence_text, source_title=source_title)
         verdict = res.get("verdict")
 
         if verdict == "SUPPORTED":

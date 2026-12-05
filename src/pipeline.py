@@ -49,7 +49,7 @@ class MockQwenModel:
     @staticmethod
     def _extract_sections(user_prompt: str) -> Tuple[str, str]:
         claim_match = re.search(
-            r"CLAIM:\s*(.*?)\s*SOURCE EVIDENCE:\s*(.*)",
+            r"CLAIM:\s*(.*?)\s*(?:SOURCE TITLE[^\n]*:.*?\n\s*)?SOURCE EVIDENCE:\s*(.*)",
             user_prompt,
             flags=re.DOTALL,
         )

@@ -68,6 +68,15 @@ class ReportSynthesizer:
         r"|\b100%\s+supported\b",
         flags=re.IGNORECASE,
     )
+    _NO_CLAIMS_ASSERTION_RE = re.compile(
+        r"\b(?:"
+        r"no\s+(?:verified\s+|extracted\s+)?claims?\s+(?:are\s+|were\s+|remain\s+)?(?:available|found|extracted|verified|present|exist)"
+        r"|zero\s+(?:verified\s+|extracted\s+)?claims?"
+        r"|0\s+(?:verified\s+|extracted\s+)?claims?"
+        r"|no\s+claims?\s+at\s+all"
+        r")\b",
+        flags=re.IGNORECASE,
+    )
 
     @staticmethod
     def _supports_max_new_tokens(generate_fn: Any) -> bool:
@@ -465,10 +474,30 @@ class ReportSynthesizer:
         }
 
         has_conflicts = context["status_counts"].get("contradicted", 0) > 0 or bool(context["conflicts"])
+        has_unanswered = bool(context["unanswered_sq_ids"])
+        claim_count = len(claims)
         conflicts_instruction = (
             '["Descriptions of contradicted/conflicted claims referencing valid claim/source IDs"]'
             if has_conflicts
             else "[]"
+        )
+        sq_summary_instruction = (
+            "Grounded summary using ONLY claims and sources assigned to this sub-question "
+            "(for sub-questions with overall_status='no_claims', state that no verified claims exist)."
+            if has_unanswered
+            else "Grounded summary using ONLY claims and sources assigned to this sub-question."
+        )
+        claims_presence_rule = (
+            f"IMPORTANT: {claim_count} verified claim(s) ARE present in VERIFIED CLAIMS above; "
+            "do NOT state that no verified claims exist or are available.\n"
+            if claim_count > 0
+            else ""
+        )
+        limitations_instruction = (
+            '["Explicit limitations, evaluation errors, or fallback metadata notes matching actual issues present; '
+            'do NOT say no verified claims are available and do NOT mention contradictions unless contradicted > 0"]'
+            if claim_count > 0
+            else '["Explicit limitations, unanswered sub-questions, and fallback metadata notes"]'
         )
 
         return (
@@ -483,6 +512,7 @@ class ReportSynthesizer:
             f"SUB-QUESTIONS:\n{json.dumps(payload_sub_questions, indent=2)}\n\n"
             f"VERIFIED CLAIMS:\n{json.dumps(payload_claims, indent=2)}\n\n"
             f"VALID CITABLE SOURCES:\n{json.dumps(payload_sources, indent=2)}\n\n"
+            f"{claims_presence_rule}"
             "Return ONLY valid JSON with this exact structure (using ONLY IDs from the ALLOWED lists above; "
             "ONLY mention verdict classes whose count > 0 in status_counts; set unresolved_conflicts to [] when contradicted == 0):\n"
             "{\n"
@@ -490,7 +520,7 @@ class ReportSynthesizer:
             '  "sub_question_reports": [\n'
             "    {\n"
             f'      "sub_question_id": "{example_sq_id}",\n'
-            '      "summary": "Grounded summary using ONLY claims and sources assigned to this sub-question (for no_claims, note that no verified claims exist).",\n'
+            f'      "summary": "{sq_summary_instruction}",\n'
             f'      "supporting_source_ids": [{json.dumps(example_src_id) if allowed_source_ids else ""}],\n'
             '      "contradicting_source_ids": [],\n'
             f'      "cited_source_ids": [{json.dumps(example_src_id) if allowed_source_ids else ""}]\n'
@@ -498,7 +528,7 @@ class ReportSynthesizer:
             "  ],\n"
             f'  "unresolved_conflicts": {conflicts_instruction},\n'
             f'  "cited_source_ids": {json.dumps(allowed_source_ids)},\n'
-            '  "limitations": ["Explicit limitations, evaluation errors, unanswered sub-questions, and fallback metadata notes; do NOT mention contradictions unless contradicted > 0"]\n'
+            f'  "limitations": {limitations_instruction}\n'
             "}"
         )
 
@@ -597,6 +627,23 @@ class ReportSynthesizer:
             raise CitationGroundingError(
                 "Model executive_summary overstated complete resolution despite unresolved items or evaluation errors."
             )
+
+        if len(context["valid_claim_ids"]) > 0:
+            if self._NO_CLAIMS_ASSERTION_RE.search(exec_summary):
+                raise CitationGroundingError(
+                    "Model executive_summary falsely claimed no verified claims exist when valid claims are present."
+                )
+            for idx, lim in enumerate(qwen_limits):
+                if self._NO_CLAIMS_ASSERTION_RE.search(lim):
+                    raise CitationGroundingError(
+                        f"Model limitation entry [{idx}] falsely claimed no verified claims exist when valid claims are present."
+                    )
+            for r in built_sub_reports:
+                meta = context["subq_meta"][r.sub_question_id]
+                if meta["overall_status"] != "no_claims" and self._NO_CLAIMS_ASSERTION_RE.search(r.summary):
+                    raise CitationGroundingError(
+                        f"Sub-question '{r.sub_question_id}' summary falsely claimed no verified claims exist despite non-empty claims."
+                    )
 
     def _validate_text_id_references(
         self,
