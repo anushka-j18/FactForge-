@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Literal, Optional, Tuple
 from .schemas import Claim, Source
-from .search_engine import DuckDuckGoSearcher, normalize_url
+from .search_engine import DuckDuckGoSearcher
 from .claim_extractor import ClaimExtractor
 from .llm.base import BaseLLMClient
 
@@ -173,10 +173,9 @@ class ReResearchHandler:
         seen_source_ids: set[str] = set()
 
         for src in retrieved_sources:
-            norm_url = normalize_url(src.url) or (src.url or "").strip()
-            if not norm_url or norm_url in seen_urls:
+            if src.url in seen_urls:
                 continue
-            seen_urls.add(norm_url)
+            seen_urls.add(src.url)
 
             if not src.sub_question_id:
                 src.sub_question_id = claim.sub_question_id

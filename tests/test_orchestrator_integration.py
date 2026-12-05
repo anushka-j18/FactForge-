@@ -512,6 +512,7 @@ def test_pipeline_run_orchestrated_and_backward_compatibility_with_run():
 
 def test_cli_mock_orchestrate_json_and_flags(tmp_path, capsys):
     out_file = tmp_path / "orchestrated.json"
+    report_dir = tmp_path / "cli_reports"
     exit_code = cli_main(
         [
             "--input",
@@ -522,6 +523,8 @@ def test_cli_mock_orchestrate_json_and_flags(tmp_path, capsys):
             "--orchestrate",
             "--max-retries",
             "1",
+            "--report-dir",
+            str(report_dir),
             "--json",
         ]
     )
@@ -547,6 +550,8 @@ def test_cli_mock_orchestrate_json_and_flags(tmp_path, capsys):
             "--max-retries",
             "0",
             "--no-synthesis",
+            "--report-dir",
+            str(report_dir),
         ]
     )
     assert exit_code_text == 0

@@ -458,6 +458,8 @@ def test_cli_query_mock_json_and_output_file(
             "1",
             "--max-retries",
             "0",
+            "--report-dir",
+            str(tmp_path / "reports"),
             "--json",
             "--output",
             str(out_file),
@@ -475,6 +477,7 @@ def test_cli_query_mock_json_and_output_file(
 
 
 def test_cli_input_backward_compatibility(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     shared_mock_pipeline: FactForgePipeline,
@@ -491,7 +494,15 @@ def test_cli_input_backward_compatibility(
     assert legacy_payload["validation"]["is_valid"] is True
 
     orch_exit = cli_main.main(
-        ["--input", "test_data/sample_postgres_mongo.json", "--mock", "--orchestrate", "--json"]
+        [
+            "--input",
+            "test_data/sample_postgres_mongo.json",
+            "--mock",
+            "--orchestrate",
+            "--report-dir",
+            str(tmp_path / "reports"),
+            "--json",
+        ]
     )
     assert orch_exit == 0
     orch_payload = json.loads(capsys.readouterr().out)
@@ -538,6 +549,8 @@ def test_cli_mock_query_json_zero_network_calls(
             "--mock",
             "--query",
             "Is PostgreSQL or MongoDB better?",
+            "--report-dir",
+            str(tmp_path / "reports"),
             "--json",
             "--output",
             str(out_file),
@@ -608,6 +621,10 @@ def test_normal_non_mock_mode_uses_real_duckduckgo_searcher(
     monkeypatch.setattr(ResearchAgent, "run", spy_run)
     monkeypatch.setattr(DuckDuckGoSearcher, "search_query", stub_ddg_search)
     monkeypatch.setattr("src.research_agent.scraper.ContentScraper.scrape_url", stub_scrape_url)
+    monkeypatch.setattr(
+        "src.research_agent.llm.local_ollama.OllamaClient.validate_ready",
+        lambda self, require_exact_model=False: (False, "offline test sandbox"),
+    )
 
     result = shared_mock_pipeline.run_from_query(
         "What year was PostgreSQL released?",
