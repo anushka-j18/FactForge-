@@ -18,7 +18,7 @@ import asyncio
 import inspect
 import logging
 import re
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from datetime import datetime, timezone
 
 from src.data.text_normalization import are_claims_semantically_equivalent, canonicalize_claim_signature
@@ -132,6 +132,8 @@ class ResearchAgent:
         seen_claims_by_sq: dict[str, List[Claim]] = {}
         seen_claim_keys: dict[tuple[str, str], Claim] = {}
         extraction_errors: List[Dict[str, str]] = []
+        search_errors: List[Dict[str, Any]] = []
+        search_events: List[Dict[str, Any]] = []
         source_counter = 1
         claim_counter = 1
 
@@ -151,11 +153,35 @@ class ResearchAgent:
 
             # 2. Search & Scrape sources for this sub-question
             logger.info(f"[Research {i}/{total_sq}] Retrieving sources for {sq_id}: '{sq_text}'")
+            events_before = len(getattr(self.searcher, "search_events", []) or [])
             sources = self.searcher.search_and_scrape(
                 sub_question=sq_text,
                 n=n_sources,
                 start_index=source_counter
             )
+            searcher_events = getattr(self.searcher, "search_events", None)
+            if isinstance(searcher_events, list) and len(searcher_events) > events_before:
+                for ev in searcher_events[events_before:]:
+                    ev_copy = dict(ev)
+                    ev_copy.setdefault("sub_question_id", sq_id)
+                    search_events.append(ev_copy)
+            search_status = getattr(self.searcher, "last_search_status", "idle")
+            search_err = getattr(self.searcher, "last_search_error", None)
+            if not sources and search_status in (
+                "connection_error",
+                "rate_limited",
+                "timeout",
+                "provider_error",
+                "unavailable",
+            ):
+                search_errors.append(
+                    {
+                        "sub_question_id": sq_id,
+                        "query": cleaned_query,
+                        "status": search_status,
+                        "error": str(search_err or search_status),
+                    }
+                )
 
             sq_seen_urls: set[str] = set()
             sq_claim_count = 0
@@ -264,6 +290,9 @@ class ResearchAgent:
                 "decomposition_error": decomp_error,
                 "extraction_error_count": len(extraction_errors),
                 "extraction_errors": extraction_errors,
+                "search_error_count": len(search_errors),
+                "search_errors": search_errors,
+                "search_events": search_events,
                 "engine": "FactForge ResearchAgent (Local AI + DuckDuckGo)",
                 "generated_at": datetime.now(timezone.utc).isoformat()
             }

@@ -52,7 +52,7 @@ class ClaimVerifier:
 
     IMPORTANT RULES:
 
-    1. Check names, entities, dates and numerical values.
+    1. Check exact names, entities, dates, software/product version numbers (e.g. 3.14 vs 3.14.4), and numerical values. Do NOT mark a claim about X.Y (or its initial release) as SUPPORTED using a patch release page like X.Y.Z unless the evidence explicitly establishes X.Y.
     2. Check negations and qualifications.
     3. Do not assume that missing evidence means contradiction.
     4. Do not introduce facts from your own knowledge.
@@ -451,8 +451,12 @@ class ClaimVerifier:
                     raise _QuoteValidationError(
                         "Qwen returned a non-substantive or navigation quotation."
                     )
+                lead_context = (evidence_text or "")[:300]
                 if not is_quote_relevant_to_claim(
-                    claim_text, evidence_quote, source_title=clean_title
+                    claim_text,
+                    evidence_quote,
+                    source_title=clean_title,
+                    source_context=lead_context,
                 ):
                     sim_score = self._quote_similarity(claim_text, evidence_quote)
                     if not is_quote_relevant_to_claim(
@@ -460,6 +464,7 @@ class ClaimVerifier:
                         evidence_quote,
                         similarity_score=sim_score,
                         source_title=clean_title,
+                        source_context=lead_context,
                     ):
                         raise _QuoteValidationError(
                             "Qwen returned an evidence_quote unrelated to the claim."

@@ -342,17 +342,23 @@ def is_quote_relevant_to_claim(
     *,
     similarity_score: Optional[float] = None,
     source_title: Optional[str] = None,
+    source_context: Optional[str] = None,
 ) -> bool:
     """
     Require supporting/contradicting quotes to provide distinctive claim evidence
-    rather than generic title/header matches, while enforcing date/metric grounding.
+    rather than generic title/header matches, while enforcing date/metric/version grounding.
     """
     if not is_substantive_quote(quote):
         return False
 
-    # If the claim asserts calendar dates, standalone years, or percentages,
-    # the quoted evidence must contain them (raw or canonicalized).
-    if not are_claim_dates_and_numbers_grounded_in_quote(claim_text, quote):
+    # If the claim asserts calendar dates, standalone years, versions, or percentages,
+    # the quoted evidence (and source scope when quote omits versions) must match cleanly.
+    if not are_claim_dates_and_numbers_grounded_in_quote(
+        claim_text,
+        quote,
+        source_title=source_title,
+        source_context=source_context,
+    ):
         return False
 
     def _norm_header_cmp(val: Optional[str]) -> str:
@@ -409,12 +415,136 @@ def is_quote_relevant_to_claim(
 
 
 _CLAIM_NUMERIC_METRIC_RE = re.compile(r"\b\d+(?:\.\d+)?%|\b(?:19|20)\d{2}\b")
+_CURRENCY_DECIMAL_RE = re.compile(r"[$€£¥₹]\s*\d+(?:\.\d+)+")
+_YYYY_DOT_DATE_RE = re.compile(r"\b(?:19|20)\d{2}\.\d{1,2}\.\d{1,2}\b")
+_VERSION_TOKEN_RE = re.compile(
+    r"(?<![.\d])\bv?(\d+\.\d+(?:\.\d+)*)\b(?!(?:\.\d|%|[a-z]*\s*%|[xmskgbt]{1,3}\b))",
+    re.IGNORECASE,
+)
 
 
-def are_claim_dates_and_numbers_grounded_in_quote(claim_text: str, exact_quote: str) -> bool:
+def extract_version_identifiers(text: str) -> Tuple[str, ...]:
     """
-    Verify that calendar dates, years, and percentage metrics asserted in claim_text
-    also appear (raw or canonicalized) inside exact_quote.
+    Extract exact dotted software/product version identifiers (e.g. '3.14', '3.14.4', '16.2'),
+    excluding currency amounts, percentages, measurement units, and YYYY.MM.DD dates.
+    """
+    if not text:
+        return ()
+    cleaned = _CURRENCY_DECIMAL_RE.sub(" ", text)
+    cleaned = _YYYY_DOT_DATE_RE.sub(" ", cleaned)
+    found: List[str] = []
+    for match in _VERSION_TOKEN_RE.finditer(cleaned):
+        ver = match.group(1)
+        if ver not in found:
+            found.append(ver)
+    return tuple(found)
+
+
+def _parse_version_tuple(ver: str) -> Tuple[int, ...]:
+    return tuple(int(p) for p in ver.split("."))
+
+
+def _strip_version_tokens(text: str) -> str:
+    cleaned = _CURRENCY_DECIMAL_RE.sub(" ", text or "")
+    cleaned = _YYYY_DOT_DATE_RE.sub(" ", cleaned)
+    return _VERSION_TOKEN_RE.sub(" ", cleaned)
+
+
+def _are_claim_versions_grounded(
+    claim_text: str,
+    exact_quote: str,
+    *,
+    source_title: Optional[str] = None,
+    source_context: Optional[str] = None,
+) -> bool:
+    """
+    Enforce exact version grounding across generic software/product releases:
+    - Prevent patch-version truncation or mutation (e.g. '3.14.4' vs '3.14' or '3.14.2').
+    - Allow major.minor ('X.Y') to match initial GA 'X.Y.0' only when evidence is not scoped
+      to a non-zero patch release ('X.Y.Z', Z > 0).
+    - Check source_title / source_context when exact_quote omits version identifiers
+      (e.g. 'Release date: April 7, 2026' on a 'Product 3.14.4' release page).
+    """
+    claim_vers = [_parse_version_tuple(v) for v in extract_version_identifiers(claim_text)]
+    quote_vers = [_parse_version_tuple(v) for v in extract_version_identifiers(exact_quote)]
+
+    title_vers = [_parse_version_tuple(v) for v in extract_version_identifiers(source_title or "")]
+    if title_vers:
+        scope_vers = title_vers
+    elif source_context:
+        scope_vers = [_parse_version_tuple(v) for v in extract_version_identifiers(source_context)]
+    else:
+        scope_vers = []
+
+    def _matches_pool(c_ver: Tuple[int, ...], pool: List[Tuple[int, ...]]) -> bool:
+        if not pool:
+            return False
+        if c_ver in pool:
+            return True
+        # Initial GA 'X.Y' <-> 'X.Y.0' only when pool does NOT contain a conflicting patch X.Y.Z (Z > 0)
+        if len(c_ver) == 2:
+            ga_tuple = (c_ver[0], c_ver[1], 0)
+            has_patch_conflict = any(
+                len(pv) >= 3 and pv[:2] == c_ver and pv[2] > 0 for pv in pool
+            )
+            if ga_tuple in pool and not has_patch_conflict:
+                return True
+        return False
+
+    if claim_vers:
+        if quote_vers:
+            for cv in claim_vers:
+                if not _matches_pool(cv, quote_vers):
+                    return False
+                # Even if quote casually mentions X.Y, reject if a different patch X.Y.Z (Z>0)
+                # dominates quote_vers without X.Y.0 when X.Y itself was omitted cleanly.
+                if len(cv) == 2 and cv not in quote_vers:
+                    if any(len(qv) >= 3 and qv[:2] == cv and qv[2] > 0 for qv in quote_vers):
+                        return False
+            return True
+
+        # Quote omitted dotted version identifiers (e.g. bare dateline "Release date: ...")
+        if scope_vers:
+            return all(_matches_pool(cv, scope_vers) for cv in claim_vers)
+        return True
+
+    # Claim has no dotted version: check if claim uses a bare major integer version (e.g. "Postgres 16")
+    # while quote or source scope specifically refers to a non-zero minor/patch (e.g. "16.4").
+    pool_to_check = quote_vers if quote_vers else scope_vers
+    if not pool_to_check:
+        return True
+
+    claim_rem = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", canonicalize_dates(claim_text))
+    bare_ints = {
+        int(m)
+        for m in re.findall(r"\b\d+\b", claim_rem)
+        if not (1900 <= int(m) <= 2099)
+    }
+    if not bare_ints:
+        return True
+
+    quote_bare_ints = {
+        int(m)
+        for m in re.findall(r"\b\d+\b", _strip_version_tokens(canonicalize_dates(exact_quote)))
+    }
+    for pv in pool_to_check:
+        if len(pv) >= 2 and pv[0] in bare_ints and pv[1] > 0:
+            # Allow only if standalone major (or major.0) is also present in the quote itself
+            if pv[0] not in quote_bare_ints and (pv[0], 0) not in pool_to_check:
+                return False
+    return True
+
+
+def are_claim_dates_and_numbers_grounded_in_quote(
+    claim_text: str,
+    exact_quote: str,
+    *,
+    source_title: Optional[str] = None,
+    source_context: Optional[str] = None,
+) -> bool:
+    """
+    Verify that calendar dates, years, version identifiers, and percentage metrics
+    asserted in claim_text match exact_quote (and source_title/context when quote omits versions).
     """
     if not claim_text or not exact_quote:
         return False
@@ -437,7 +567,12 @@ def are_claim_dates_and_numbers_grounded_in_quote(claim_text: str, exact_quote: 
     if claim_metrics and not claim_metrics.issubset(quote_metrics):
         return False
 
-    return True
+    return _are_claim_versions_grounded(
+        claim_text,
+        exact_quote,
+        source_title=source_title,
+        source_context=source_context,
+    )
 
 
 def strip_markdown_fences(response: str) -> str:

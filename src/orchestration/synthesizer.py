@@ -30,11 +30,11 @@ Your task is to summarize ONLY the verified claims, confidence scores, sub-quest
 STRICT RULES:
 1. Closed-world IDs ONLY: Do NOT invent claim IDs (CLM-*), source IDs (SRC-*), sub-question IDs (SUB-*), or URLs. Every ID you mention must come verbatim from the supplied allowed lists.
 2. Include EVERY supplied sub_question_id as a key in `sub_question_summaries` exactly once and NEVER add extra sub-question IDs.
-3. For any sub-question whose `overall_status` is `no_claims`, state explicitly in its summary that no verified claims were extracted for it.
+3. For any sub-question whose `overall_status` is `no_claims`, note ONLY inside `sub_question_summaries[sub_question_id]` that it remained unanswered because zero claims were retrieved for that sub-question — NEVER state in `executive_summary` that zero or no verified claims exist overall when any claims are present.
 4. Do NOT change verification statuses or upgrade unsupported, contradicted, or failed claims into supported claims.
 5. Only mention contradictions or conflicting sources when contradicted > 0.
 6. Do NOT cite unrelated or unavailable source IDs.
-7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations. Only describe verdict categories (supported, partially_supported, contradicted, unsupported, failed) with count > 0.
+7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations. Only describe verdict categories (supported, partially_supported, contradicted, unsupported, failed) with count > 0. When partially_supported > 0, `executive_summary` MUST explicitly acknowledge the partially supported finding(s).
 8. Return ONLY a valid JSON object matching the requested narrative schema (supporting citations, conflicts, and limitations will be assembled deterministically).
 """
 
@@ -73,6 +73,19 @@ class ReportSynthesizer:
         r"|0\s+(?:verified\s+|extracted\s+)?claims?"
         r"|no\s+claims?\s+at\s+all"
         r")\b",
+        flags=re.IGNORECASE,
+    )
+    _NO_SUPPORT_ASSERTION_RE = re.compile(
+        r"\b(?:"
+        r"no\s+(?:supported|supporting)\s+(?:claims?|findings?|evidence)"
+        r"|zero\s+(?:supported|supporting)\s+(?:claims?|findings?)"
+        r"|none\s+of\s+the\s+claims?\s+(?:are|were)\s+(?:partially\s+)?supported"
+        r"|(?:all|every)\s+claims?\s+(?:are|were|remain)\s+unsupported"
+        r")\b",
+        flags=re.IGNORECASE,
+    )
+    _PARTIAL_SUPPORT_ACK_RE = re.compile(
+        r"\b(?:partially[\s-]+supported|partially_supported|partial\s+support|single[\s-]+source\s+support)\b",
         flags=re.IGNORECASE,
     )
 
@@ -473,18 +486,44 @@ class ReportSynthesizer:
 
         has_conflicts = context["status_counts"].get("contradicted", 0) > 0 or bool(context["conflicts"])
         has_unanswered = bool(context["unanswered_sq_ids"])
+        answered_sq_ids = [
+            sq_id for sq_id in allowed_subq_ids if sq_id not in set(context["unanswered_sq_ids"])
+        ]
         claim_count = len(claims)
-        claims_presence_rule = (
-            f"IMPORTANT: {claim_count} verified claim(s) ARE present in VERIFIED CLAIMS above; "
-            "do NOT state that no verified claims exist or are available.\n"
-            if claim_count > 0
-            else ""
-        )
-        no_claims_rule = (
-            "For any sub-question with overall_status='no_claims', state that no verified claims exist.\n"
-            if has_unanswered
-            else ""
-        )
+        sup_count = int(context["status_counts"].get("supported", 0))
+        part_count = int(context["status_counts"].get("partially_supported", 0))
+        con_count = int(context["status_counts"].get("contradicted", 0))
+        unsup_count = int(context["status_counts"].get("unsupported", 0))
+
+        if claim_count > 0:
+            claims_presence_rule = (
+                f"IMPORTANT: {claim_count} verified claim(s) ARE present in VERIFIED CLAIMS above "
+                f"(supported={sup_count}, partially_supported={part_count}, "
+                f"contradicted={con_count}, unsupported={unsup_count}). "
+                "Do NOT state in executive_summary that no verified claims exist or are available.\n"
+            )
+            if part_count > 0:
+                claims_presence_rule += (
+                    f"PARTIAL SUPPORT REQUIREMENT: {part_count} claim(s) are partially_supported — "
+                    "executive_summary MUST explicitly state that claim(s)/finding(s) are partially supported "
+                    "and summarize their verified finding cleanly.\n"
+                )
+        else:
+            claims_presence_rule = ""
+
+        if has_unanswered and claim_count > 0:
+            no_claims_rule = (
+                f"UNANSWERED SUB-QUESTION GUIDANCE: Only {context['unanswered_sq_ids']} remained unanswered; "
+                f"report that solely inside sub_question_summaries for {context['unanswered_sq_ids']}, while "
+                f"executive_summary reports BOTH what {answered_sq_ids} found and that {context['unanswered_sq_ids']} remained unanswered.\n"
+            )
+        elif has_unanswered:
+            no_claims_rule = (
+                "Since 0 claims exist across all sub-questions, state clearly that all sub-questions remained unanswered.\n"
+            )
+        else:
+            no_claims_rule = ""
+
         conflict_rule = (
             "Mention the unresolved contradiction(s) accurately.\n"
             if has_conflicts
@@ -492,7 +531,11 @@ class ReportSynthesizer:
         )
         narrative_subq_schema = {
             sq_id: (
-                f"State explicitly that no verified claims were extracted for {sq_id}."
+                (
+                    f"State that {sq_id} remained unanswered because zero claims were retrieved for this sub-question."
+                    if claim_count > 0
+                    else f"State explicitly that no verified claims were extracted for {sq_id}."
+                )
                 if context["subq_meta"][sq_id]["overall_status"] == "no_claims"
                 else f"Concise 1-2 sentence grounded summary for {sq_id} using ONLY its claims/sources."
             )
@@ -569,6 +612,7 @@ class ReportSynthesizer:
     ) -> None:
         """Reject Qwen synthesis outputs that semantically contradict actual verified outcomes."""
         status_counts: Dict[str, int] = context["status_counts"]
+        supported_count = int(status_counts.get("supported", 0))
         contradicted_count = int(status_counts.get("contradicted", 0))
         partially_supported_count = int(status_counts.get("partially_supported", 0))
         unsupported_count = int(status_counts.get("unsupported", 0))
@@ -629,6 +673,16 @@ class ReportSynthesizer:
             if self._NO_CLAIMS_ASSERTION_RE.search(exec_summary):
                 raise CitationGroundingError(
                     "Model executive_summary falsely claimed no verified claims exist when valid claims are present."
+                )
+            if (supported_count + partially_supported_count) > 0 and self._NO_SUPPORT_ASSERTION_RE.search(
+                exec_summary
+            ):
+                raise CitationGroundingError(
+                    "Model executive_summary denied support despite supported or partially_supported claims existing."
+                )
+            if partially_supported_count > 0 and not self._PARTIAL_SUPPORT_ACK_RE.search(exec_summary):
+                raise CitationGroundingError(
+                    "Model executive_summary failed to acknowledge partially supported claims present in verified outcomes."
                 )
             for idx, lim in enumerate(qwen_limits):
                 if self._NO_CLAIMS_ASSERTION_RE.search(lim):
@@ -1436,27 +1490,48 @@ class ReportSynthesizer:
             overall_label=overall_label,
         )
 
-        try:
+        def _invoke_qwen(prompt_text: str) -> Any:
             if self._supports_max_new_tokens(self.qwen.generate_json):
-                raw_json = self.qwen.generate_json(
+                return self.qwen.generate_json(
                     system_prompt=SYNTHESIS_SYSTEM_PROMPT,
-                    user_prompt=user_prompt,
+                    user_prompt=prompt_text,
                     max_new_tokens=self._SYNTHESIS_MAX_NEW_TOKENS,
                 )
-            else:
-                raw_json = self.qwen.generate_json(
-                    system_prompt=SYNTHESIS_SYSTEM_PROMPT,
-                    user_prompt=user_prompt,
-                )
-            return self._validate_and_build_qwen_report(
-                raw_json=raw_json,
-                original_query=original_query,
-                claims=coerced_claims,
-                source_map=source_map,
-                context=context,
-                overall_conf=overall_conf,
-                overall_label=overall_label,
+            return self.qwen.generate_json(
+                system_prompt=SYNTHESIS_SYSTEM_PROMPT,
+                user_prompt=prompt_text,
             )
+
+        try:
+            raw_json = _invoke_qwen(user_prompt)
+            try:
+                return self._validate_and_build_qwen_report(
+                    raw_json=raw_json,
+                    original_query=original_query,
+                    claims=coerced_claims,
+                    source_map=source_map,
+                    context=context,
+                    overall_conf=overall_conf,
+                    overall_label=overall_label,
+                )
+            except CitationGroundingError as first_val_err:
+                retry_prompt = (
+                    f"{user_prompt}\n\n"
+                    f"PREVIOUS SYNTHESIS VALIDATION ERROR:\n{first_val_err}\n"
+                    "CORRECTION REQUIRED: Rewrite executive_summary and sub_question_summaries so they strictly "
+                    "satisfy EVERY status count and rule above (do NOT say zero/no verified claims exist when "
+                    "claims exist, and explicitly acknowledge partially supported findings when partially_supported > 0)."
+                )
+                retry_json = _invoke_qwen(retry_prompt)
+                return self._validate_and_build_qwen_report(
+                    raw_json=retry_json,
+                    original_query=original_query,
+                    claims=coerced_claims,
+                    source_map=source_map,
+                    context=context,
+                    overall_conf=overall_conf,
+                    overall_label=overall_label,
+                )
         except (
             CitationGroundingError,
             ValidationError,

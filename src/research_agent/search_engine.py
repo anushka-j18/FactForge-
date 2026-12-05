@@ -1,9 +1,10 @@
 """Zero-Cost Web Search Engine using DuckDuckGo with Domain Diversity Filtering."""
 
 from __future__ import annotations
+import inspect
 import logging
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urlunparse
 
@@ -44,7 +45,9 @@ def normalize_url(url: str) -> str:
 
 
 class DuckDuckGoSearcher:
-    """Executes live web searches via DuckDuckGo and enforces domain diversity."""
+    """Executes live web searches via DuckDuckGo with multi-backend fallback and domain filtering."""
+
+    _FALLBACK_BACKENDS: Tuple[str, ...] = ("auto", "duckduckgo", "brave", "wikipedia")
 
     def __init__(
         self,
@@ -57,6 +60,50 @@ class DuckDuckGoSearcher:
         self.search_retries = max(1, int(search_retries))
         self._scrape_cache: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]] = {}
         self._search_cache: Dict[str, Tuple[List[dict], bool]] = {}
+        self.last_search_status: str = "idle"
+        self.last_search_error: Optional[str] = None
+        self.search_events: List[Dict[str, Any]] = []
+
+    @staticmethod
+    def _classify_search_error(exc: Exception) -> str:
+        """Categorize provider exceptions into distinct search failure classes."""
+        name = type(exc).__name__.lower()
+        msg = str(exc).lower()
+        combined = f"{name} {msg}"
+        if "timeout" in combined or "timed out" in combined:
+            return "timeout"
+        if any(
+            tok in combined
+            for tok in ("429", "202", "rate limit", "ratelimit", "too many requests")
+        ):
+            return "rate_limited"
+        if any(
+            tok in combined
+            for tok in (
+                "connecterror",
+                "connection",
+                "refused",
+                "ssl",
+                "tls",
+                "dns",
+                "nodename",
+                "name or service",
+                "network",
+            )
+        ):
+            return "connection_error"
+        return "provider_error"
+
+    @staticmethod
+    def _supports_backend_kwarg(text_fn: Any) -> bool:
+        try:
+            sig = inspect.signature(text_fn)
+        except (TypeError, ValueError):
+            return False
+        params = sig.parameters
+        if "backend" in params:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
     def clean_search_query(self, query: str) -> str:
         """Strips conversational fluff words and front-loads primary entities for targeted technical retrieval."""
@@ -94,39 +141,144 @@ class DuckDuckGoSearcher:
         return query
 
     def search_query(self, query: str, max_results: int = 10, retries: Optional[int] = None) -> List[dict]:
-        """Queries DuckDuckGo with bounded retry/backoff and query-level caching."""
+        """Queries DuckDuckGo with multi-backend fallback, bounded retries, and error classification."""
+        self.last_search_status = "idle"
+        self.last_search_error = None
+
         if DDGS is None:
-            logger.error("ddgs or duckduckgo_search is not installed.")
+            err_msg = "ddgs or duckduckgo_search is not installed."
+            logger.error(err_msg)
+            self.last_search_status = "unavailable"
+            self.last_search_error = err_msg
+            self.search_events.append(
+                {
+                    "query": query,
+                    "status": "unavailable",
+                    "error": err_msg,
+                    "backends_tried": [],
+                    "result_count": 0,
+                    "fallback_used": False,
+                }
+            )
             return []
 
         cache_key = (query or "").strip().lower()
         if cache_key and cache_key in self._search_cache:
             cached_results, is_exhausted = self._search_cache[cache_key]
             if is_exhausted or len(cached_results) >= max_results:
+                self.last_search_status = "ok" if cached_results else "empty_results"
                 return list(cached_results)[:max_results]
 
         max_attempts = max(1, self.search_retries if retries is None else int(retries))
+        attempt_errors: List[Dict[str, str]] = []
+        backends_tried: List[str] = []
+        clean_empty_seen = False
+
         for attempt in range(1, max_attempts + 1):
             try:
                 with DDGS() as ddgs:
-                    results = list(ddgs.text(query, max_results=max_results))
-                    if results:
-                        if cache_key:
-                            self._search_cache[cache_key] = (list(results), len(results) < max_results)
-                        return results
-            except Exception as e:
-                if attempt < max_attempts:
-                    wait_time = min(1.25 ** attempt, 2.0)
-                    logger.warning(
-                        f"DuckDuckGo search attempt {attempt}/{max_attempts} failed: {e}. Backing off {wait_time:.1f}s"
+                    supports_backend = self._supports_backend_kwarg(ddgs.text)
+                    backend_plan: Tuple[Optional[str], ...] = (
+                        self._FALLBACK_BACKENDS if supports_backend else (None,)
                     )
-                    time.sleep(wait_time)
-                else:
-                    logger.warning(f"DuckDuckGo search attempt {attempt}/{max_attempts} failed: {e}.")
+                    for idx_b, backend in enumerate(backend_plan):
+                        label = backend or "default"
+                        backends_tried.append(label)
+                        try:
+                            if backend is not None:
+                                results = list(ddgs.text(query, max_results=max_results, backend=backend))
+                            else:
+                                results = list(ddgs.text(query, max_results=max_results))
+                        except Exception as exc:
+                            err_cat = self._classify_search_error(exc)
+                            err_detail = f"{type(exc).__name__}: {exc}"
+                            attempt_errors.append(
+                                {"backend": label, "category": err_cat, "error": err_detail}
+                            )
+                            logger.warning(
+                                f"Search backend '{label}' failed on attempt {attempt}/{max_attempts} "
+                                f"[{err_cat}]: {err_detail}"
+                            )
+                            continue
 
-        logger.warning(f"No usable search results for query: '{query}' after {max_attempts} attempt(s).")
-        if cache_key:
-            self._search_cache[cache_key] = ([], True)
+                        if results:
+                            fallback_used = idx_b > 0 or bool(attempt_errors)
+                            self.last_search_status = "ok"
+                            self.last_search_error = None
+                            if cache_key:
+                                self._search_cache[cache_key] = (
+                                    list(results),
+                                    len(results) < max_results,
+                                )
+                            self.search_events.append(
+                                {
+                                    "query": query,
+                                    "status": "ok",
+                                    "error": None,
+                                    "backends_tried": backends_tried,
+                                    "selected_backend": label,
+                                    "fallback_used": fallback_used,
+                                    "prior_errors": attempt_errors,
+                                    "result_count": len(results),
+                                }
+                            )
+                            return results
+
+                        clean_empty_seen = True
+                        # If primary 'auto' yielded [] cleanly without exception, allow one fallback to
+                        # 'duckduckgo' before stopping, avoiding extra fan-out on genuinely empty queries.
+                        if backend == "auto" and idx_b + 1 < len(backend_plan):
+                            continue
+                        if not supports_backend or backend != "auto":
+                            break
+            except Exception as outer_exc:
+                err_cat = self._classify_search_error(outer_exc)
+                err_detail = f"{type(outer_exc).__name__}: {outer_exc}"
+                attempt_errors.append(
+                    {"backend": "client", "category": err_cat, "error": err_detail}
+                )
+                logger.warning(
+                    f"Search client initialization/session failed on attempt {attempt}/{max_attempts} "
+                    f"[{err_cat}]: {err_detail}"
+                )
+
+            if attempt < max_attempts:
+                wait_time = min(0.5 * attempt, 1.0)
+                time.sleep(wait_time)
+
+        if attempt_errors:
+            categories = [e["category"] for e in attempt_errors]
+            for preferred in ("connection_error", "rate_limited", "timeout", "provider_error"):
+                if preferred in categories:
+                    self.last_search_status = preferred
+                    break
+            else:
+                self.last_search_status = "provider_error"
+            self.last_search_error = "; ".join(
+                f"{e['backend']}[{e['category']}]: {e['error']}" for e in attempt_errors
+            )
+            logger.warning(
+                f"Search failed for query '{query}' after {max_attempts} attempt(s) "
+                f"({self.last_search_status}): {self.last_search_error}"
+            )
+        else:
+            self.last_search_status = "empty_results"
+            self.last_search_error = None
+            logger.warning(f"Genuine empty search results for query: '{query}'.")
+            if cache_key and clean_empty_seen:
+                self._search_cache[cache_key] = ([], True)
+
+        self.search_events.append(
+            {
+                "query": query,
+                "status": self.last_search_status,
+                "error": self.last_search_error,
+                "backends_tried": backends_tried,
+                "fallback_used": len(set(backends_tried)) > 1,
+                "prior_errors": attempt_errors,
+                "result_count": 0,
+            }
+        )
         return []
 
     def filter_by_domain_diversity(self, raw_results: List[dict], target_n: int) -> List[dict]:

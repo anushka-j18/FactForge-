@@ -24,7 +24,7 @@ STRICT EXTRACTION RULES:
 1. ATOMIC & FACTUAL: Each claim must express exactly ONE testable fact, benchmark, or technical assertion.
 2. NO HEADERS OR METADATA: Do NOT extract titles, article subtitles, author names, navigation text, or generic intros (e.g. "A practical comparison of...").
 3. SELF-CONTAINED: Every claim must be an independent sentence. Resolve all pronouns ("it", "this", "the database", "they") into explicit nouns (e.g. "PostgreSQL", "MongoDB", "Vellore Institute of Technology") so the claim can be verified in isolation.
-4. VERBATIM GROUNDING: For each claim, you MUST provide the `exact_quote` from the raw passage that directly supports it. Copy only 1-2 relevant sentences, never navigation menus, headings (like "On this page"), or entire multi-paragraph sections, NEVER paraphrase the quote, and ensure every date, year, version, and metric asserted in `claim` appears in `quote`.
+4. VERBATIM GROUNDING & EXACT VERSIONING: For each claim, you MUST provide the `exact_quote` from the raw passage that directly supports it. Copy only 1-2 relevant sentences, never navigation menus, headings (like "On this page"), or entire multi-paragraph sections, NEVER paraphrase the quote, preserve exact software/product version numbers without truncating or generalizing patch versions (e.g. keep `3.14.4` distinct from `3.14`, keep `16.4` distinct from `16`), and ensure every date, year, version, and metric asserted in `claim` appears accurately in `quote` and matches the source scope.
 5. FACET ALIGNMENT & NO FABRICATION: Answer the exact sub-question asked.
    - If the sub-question asks about features, architecture, benchmarks, or changes, extract distinct atomic claims specifically about those features/benchmarks/changes — do NOT extract a bare release-date claim unless the sub-question asks when something was released.
    - If the sub-question asks about a release date, timeline, schedule, or when something occurred, extract ONLY claims containing the relevant date/year/timeline facts — do NOT extract unrelated feature, architecture, or capability claims.
@@ -280,10 +280,16 @@ Extract {count_hint} and exact quotes directly answering this sub-question as JS
                 logger.debug(f"Discarding semantic-mismatch claim on {source.source_id}: '{claim_text}'")
                 continue
 
-            if not are_claim_dates_and_numbers_grounded_in_quote(claim_text, exact_quote):
+            lead_context = strip_leading_navigation_lines(source.raw_text or "")[:300]
+            if not are_claim_dates_and_numbers_grounded_in_quote(
+                claim_text,
+                exact_quote,
+                source_title=source.title,
+                source_context=lead_context,
+            ):
                 rejected_semantic += 1
                 logger.debug(
-                    f"Discarding claim with ungrounded date/metric on {source.source_id}: '{claim_text}'"
+                    f"Discarding claim with ungrounded date/metric/version on {source.source_id}: '{claim_text}'"
                 )
                 continue
 

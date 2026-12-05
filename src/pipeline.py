@@ -638,10 +638,15 @@ class FactForgePipeline:
         decomp_fallback = bool(research_meta.get("decomposition_fallback_used", False))
         decomp_err = research_meta.get("decomposition_error")
         ext_errors = list(research_meta.get("extraction_errors", []) or [])
+        search_errors = list(research_meta.get("search_errors", []) or [])
+        search_events = list(research_meta.get("search_events", []) or [])
         result.summary["research_decomposition_fallback_used"] = decomp_fallback
         result.summary["research_decomposition_error"] = decomp_err
         result.summary["research_extraction_error_count"] = len(ext_errors)
         result.summary["research_extraction_errors"] = ext_errors
+        result.summary["search_error_count"] = len(search_errors)
+        result.summary["search_errors"] = search_errors
+        result.summary["search_events"] = search_events
 
         empty_retrieval = (
             len(research_output.sources) == 0
@@ -721,5 +726,13 @@ class FactForgePipeline:
                 )
                 if ext_note not in result.synthesized_report.limitations:
                     result.synthesized_report.limitations.append(ext_note)
+            for s_err in search_errors:
+                if isinstance(s_err, dict):
+                    sq_ref = s_err.get("sub_question_id", "UNKNOWN")
+                    st = s_err.get("status", "provider_error")
+                    detail = s_err.get("error", "")
+                    s_note = f"Search retrieval failed for {sq_ref} ({st}): {detail}"
+                    if s_note not in result.synthesized_report.limitations:
+                        result.synthesized_report.limitations.append(s_note)
 
         return result
