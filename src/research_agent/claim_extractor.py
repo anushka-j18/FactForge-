@@ -25,7 +25,10 @@ STRICT EXTRACTION RULES:
 2. NO HEADERS OR METADATA: Do NOT extract titles, article subtitles, author names, navigation text, or generic intros (e.g. "A practical comparison of...").
 3. SELF-CONTAINED: Every claim must be an independent sentence. Resolve all pronouns ("it", "this", "the database", "they") into explicit nouns (e.g. "PostgreSQL", "MongoDB", "Vellore Institute of Technology") so the claim can be verified in isolation.
 4. VERBATIM GROUNDING: For each claim, you MUST provide the `exact_quote` from the raw passage that directly supports it. Copy only 1-2 relevant sentences, never navigation menus, headings (like "On this page"), or entire multi-paragraph sections, NEVER paraphrase the quote, and ensure every date, year, version, and metric asserted in `claim` appears in `quote`.
-5. FACET ALIGNMENT & NO FABRICATION: Answer the exact sub-question asked. If the sub-question asks about features, architecture, benchmarks, or changes, extract distinct atomic claims specifically about those features/benchmarks/changes — do NOT extract a bare release-date claim unless the sub-question asks when something was released. If the passage does not discuss the technical topic or entities in the sub-question, return an empty list `{"claims": []}`. NEVER fabricate or force a connection between unrelated text and the sub-question.
+5. FACET ALIGNMENT & NO FABRICATION: Answer the exact sub-question asked.
+   - If the sub-question asks about features, architecture, benchmarks, or changes, extract distinct atomic claims specifically about those features/benchmarks/changes — do NOT extract a bare release-date claim unless the sub-question asks when something was released.
+   - If the sub-question asks about a release date, timeline, schedule, or when something occurred, extract ONLY claims containing the relevant date/year/timeline facts — do NOT extract unrelated feature, architecture, or capability claims.
+   - If the passage does not discuss the technical topic or facts requested by the sub-question, return an empty list `{"claims": []}`. NEVER fabricate or force a connection between unrelated text and the sub-question.
 6. MULTI-CLAIM COVERAGE: When a passage describes multiple distinct relevant facts or features, extract multiple discrete atomic claims (one fact per claim) rather than only the opening headline.
 7. Output MUST be valid JSON adhering strictly to:
    {
@@ -129,41 +132,64 @@ class ClaimExtractor:
         excerpt = "\n\n".join(blocks[i] for i in selected)
         return excerpt[:max_chars]
 
-    @staticmethod
-    def _is_off_facet_date_substitution(claim_text: str, sub_question: str) -> bool:
-        """Reject bare release-date claims extracted for feature/benchmark/architecture sub-questions."""
+    _CALENDAR_DATE_OR_YEAR_RE = re.compile(
+        r"\b(?:19|20)\d{2}\b|"
+        r"\b(?:jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|"
+        r"aug|august|sep|sept|september|oct|october|nov|november|dec|december)\.?\s+\d{1,2}\b|"
+        r"\b\d{4}-\d{2}-\d{2}\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_off_facet_claim(
+        cls, claim_text: str, sub_question: str, source_raw_text: str = ""
+    ) -> bool:
+        """
+        Enforce symmetric facet alignment between a sub-question and an extracted claim.
+
+        1) Feature/benchmark/architecture sub-questions reject bare release-date claims.
+        2) Date/when/timeline sub-questions reject dateless feature/overview claims when the
+           source itself contains a calendar date or year.
+        """
         sq_low = (sub_question or "").lower()
         date_intent_terms = (
             "when", "date", "release date", "released", "timeline",
             "schedule", "year", "founded", "end of life", "eol",
         )
-        if any(term in sq_low for term in date_intent_terms):
-            return False
-
         non_date_intent_terms = (
             "feature", "features", "new", "added", "introduced", "change",
             "changes", "architecture", "benchmark", "benchmarks", "performance",
             "capability", "capabilities", "improvement", "improvements",
         )
-        if not any(term in sq_low for term in non_date_intent_terms):
-            return False
-
+        has_date_intent = any(term in sq_low for term in date_intent_terms)
+        has_non_date_intent = any(term in sq_low for term in non_date_intent_terms)
         claim_low = (claim_text or "").lower()
-        is_release_date_claim = bool(
-            re.search(
-                r"\b(?:was\s+|became\s+)?(?:officially\s+)?released\s+on\b|\brelease\s+date\b",
-                claim_low,
-            )
-        )
-        if not is_release_date_claim:
-            return False
 
-        # Allow if the claim also genuinely states a concrete feature/capability alongside release
-        feature_predicates = (
-            "introduces", "adds", "includes", "supports", "improves",
-            "enables", "provides", "reduces", "increases", "faster",
-        )
-        return not any(pred in claim_low for pred in feature_predicates)
+        # Direction A: Feature/benchmark sub-question must not substitute bare release dates.
+        if has_non_date_intent and not has_date_intent:
+            is_release_date_claim = bool(
+                re.search(
+                    r"\b(?:was\s+|became\s+)?(?:officially\s+)?released\s+on\b|\brelease\s+date\b",
+                    claim_low,
+                )
+            )
+            if not is_release_date_claim:
+                return False
+            feature_predicates = (
+                "introduces", "adds", "includes", "supports", "improves",
+                "enables", "provides", "reduces", "increases", "faster",
+            )
+            return not any(pred in claim_low for pred in feature_predicates)
+
+        # Direction B: Date/when sub-question must not pull dateless feature/overview claims
+        # when the underlying source text actually provides date/year evidence.
+        if has_date_intent and not has_non_date_intent:
+            if source_raw_text.strip() and not cls._CALENDAR_DATE_OR_YEAR_RE.search(source_raw_text):
+                return False
+            has_claim_date = bool(cls._CALENDAR_DATE_OR_YEAR_RE.search(claim_text or ""))
+            return not has_claim_date
+
+        return False
 
     def extract(
         self,
@@ -261,10 +287,10 @@ Extract {count_hint} and exact quotes directly answering this sub-question as JS
                 )
                 continue
 
-            if self._is_off_facet_date_substitution(claim_text, sub_question):
+            if self._is_off_facet_claim(claim_text, sub_question, source.raw_text):
                 rejected_offtopic += 1
                 logger.debug(
-                    f"Discarding off-facet release-date claim for '{sub_question}' on {source.source_id}: '{claim_text}'"
+                    f"Discarding off-facet claim for '{sub_question}' on {source.source_id}: '{claim_text}'"
                 )
                 continue
 

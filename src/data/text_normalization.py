@@ -92,6 +92,12 @@ _STOPWORDS: Set[str] = {
     "into", "also", "while", "about", "page", "article", "section", "contents",
 }
 
+_GENERIC_HEADER_WORDS: Set[str] = {
+    "new", "latest", "stable", "major", "minor", "version", "overview",
+    "introduction", "guide", "documentation", "article", "section", "page",
+    "index", "what", "whats", "changes", "features", "programming", "language",
+}
+
 _NEGATION_WORDS: Set[str] = {
     "not", "no", "never", "without", "neither", "nor", "cannot", "cant",
     "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "wont",
@@ -335,17 +341,68 @@ def is_quote_relevant_to_claim(
     quote: str,
     *,
     similarity_score: Optional[float] = None,
+    source_title: Optional[str] = None,
 ) -> bool:
-    """Require supporting/contradicting quotes to relate substantively to the claim."""
+    """
+    Require supporting/contradicting quotes to provide distinctive claim evidence
+    rather than generic title/header matches, while enforcing date/metric grounding.
+    """
     if not is_substantive_quote(quote):
         return False
 
+    # If the claim asserts calendar dates, standalone years, or percentages,
+    # the quoted evidence must contain them (raw or canonicalized).
+    if not are_claim_dates_and_numbers_grounded_in_quote(claim_text, quote):
+        return False
+
+    def _norm_header_cmp(val: Optional[str]) -> str:
+        clean_val = (val or "").replace("\u2019", "'").replace("\u2018", "'")
+        clean_val = re.sub(r"[^\w\s.]", " ", clean_val.casefold())
+        return re.sub(r"\s+", " ", clean_val).strip()
+
+    norm_quote_plain = _norm_header_cmp(quote)
+    norm_title_plain = _norm_header_cmp(source_title)
+    quote_word_count = len((quote or "").split())
+
     claim_tokens = extract_meaningful_tokens(claim_text)
     quote_tokens = extract_meaningful_tokens(quote)
-    if claim_tokens and quote_tokens and (claim_tokens & quote_tokens):
+    claim_distinctive = claim_tokens - _GENERIC_HEADER_WORDS
+    quote_distinctive = quote_tokens - _GENERIC_HEADER_WORDS
+
+    canon_claim_dates = set(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", canonicalize_dates(claim_text)))
+    canon_quote_dates = set(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", canonicalize_dates(quote)))
+    shared_dates = canon_claim_dates & canon_quote_dates
+
+    # Reject short bare page-title or section-header echoes when they lack distinctive claim predicates
+    if not shared_dates and quote_word_count <= 7 and re.match(
+        r"^(?:what['’]?s\s+new|what\s+is\s+new|overview\s+of|introduction\s+to|changelog|release\s+notes|documentation)\b",
+        (quote or "").strip(),
+        flags=re.IGNORECASE,
+    ):
+        return False
+
+    if norm_title_plain and (
+        norm_quote_plain == norm_title_plain
+        or (quote_word_count <= 8 and norm_quote_plain and norm_quote_plain in norm_title_plain)
+    ):
+        overlap_dist = claim_distinctive & quote_distinctive
+        if not shared_dates and len(overlap_dist) < len(claim_distinctive):
+            return False
+
+    shared_distinctive = claim_distinctive & quote_distinctive
+    denom = max(1, len(claim_distinctive))
+    distinctive_ratio = len(shared_distinctive) / denom
+
+    if shared_dates and (claim_tokens & quote_tokens):
         return True
 
-    if similarity_score is not None and similarity_score >= 0.30:
+    if len(claim_distinctive) >= 5:
+        if len(shared_distinctive) >= 2 and distinctive_ratio >= 0.20:
+            return True
+    elif len(shared_distinctive) >= 1 and distinctive_ratio >= 0.25:
+        return True
+
+    if similarity_score is not None and similarity_score >= 0.38 and (claim_tokens & quote_tokens):
         return True
 
     return False

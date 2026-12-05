@@ -11,6 +11,11 @@ from src.data.text_normalization import (
 )
 from .independence import SourceIndependenceFilter
 
+
+class _QuoteValidationError(ValueError):
+    """Internal marker for quotation-level validation failures eligible for one corrective retry."""
+
+
 class ClaimVerifier:
     """
     Verifies extracted research claims against multiple linked source evidence records,
@@ -51,8 +56,8 @@ class ClaimVerifier:
     2. Check negations and qualifications.
     3. Do not assume that missing evidence means contradiction.
     4. Do not introduce facts from your own knowledge.
-    5. Never invent, paraphrase, reconstruct, or combine quotations.
-    6. For SUPPORTED or CONTRADICTED, provide an exact contiguous quotation copied verbatim from the supplied source evidence in "evidence_quote".
+    5. Never invent, paraphrase, reconstruct, or combine quotations (never splice non-adjacent text with "...").
+    6. For SUPPORTED or CONTRADICTED, provide an exact contiguous quotation copied verbatim from the supplied source evidence in "evidence_quote" (one specific factual sentence or dateline — NEVER a generic page title or section heading alone).
     7. For INSUFFICIENT_EVIDENCE, return an empty string "" for "evidence_quote".
     8. If no exact verbatim quotation can be identified in the supplied source evidence, choose INSUFFICIENT_EVIDENCE rather than inventing a quotation.
     9. Distinguish partial support from complete support.
@@ -337,6 +342,52 @@ class ClaimVerifier:
         {focused_evidence}
         """
 
+        verdict, reasoning, evidence_quote = self._call_and_parse_qwen(user_prompt)
+
+        try:
+            self._validate_quote(
+                claim_text=claim_text,
+                evidence_text=evidence_text,
+                clean_title=clean_title,
+                verdict=verdict,
+                evidence_quote=evidence_quote,
+            )
+        except _QuoteValidationError as first_quote_err:
+            # Perform at most ONE bounded corrective retry focused purely on exact verbatim quoting
+            # (or INSUFFICIENT_EVIDENCE with "" when no valid quote exists).
+            retry_prompt = self._build_corrective_retry_prompt(
+                claim_text=claim_text,
+                focused_evidence=focused_evidence,
+                clean_title=clean_title,
+                previous_verdict=verdict,
+                previous_quote=evidence_quote,
+                failure_reason=str(first_quote_err),
+            )
+            try:
+                verdict, reasoning, evidence_quote = self._call_and_parse_qwen(retry_prompt)
+                self._validate_quote(
+                    claim_text=claim_text,
+                    evidence_text=evidence_text,
+                    clean_title=clean_title,
+                    verdict=verdict,
+                    evidence_quote=evidence_quote,
+                )
+            except Exception as retry_err:
+                raise ValueError(
+                    f"{first_quote_err} (corrective retry failed: {retry_err})"
+                ) from retry_err
+
+        verified_output = {
+            "verdict": verdict,
+            "reasoning": reasoning,
+            "evidence_quote": evidence_quote,
+            "status": "completed"
+        }
+        self._verification_cache[cache_key] = dict(verified_output)
+        return verified_output
+
+    def _call_and_parse_qwen(self, user_prompt: str) -> Tuple[str, str, str]:
+        """Invoke Qwen verification once and validate JSON structure and core field types."""
         if self._supports_max_new_tokens(self.qwen.generate_json):
             result = self.qwen.generate_json(
                 system_prompt=self.SYSTEM_PROMPT,
@@ -354,57 +405,99 @@ class ClaimVerifier:
 
         required_fields = {"verdict", "reasoning", "evidence_quote"}
         missing = required_fields - set(result.keys())
-
         if missing:
             raise ValueError(f"Qwen response missing fields: {missing}")
 
         raw_verdict = result["verdict"]
         verdict = str(raw_verdict).strip().upper() if isinstance(raw_verdict, str) else raw_verdict
-
         if verdict not in self.VALID_VERDICTS:
             raise ValueError(f"Invalid verification verdict: {raw_verdict}")
 
         reasoning = result["reasoning"]
         evidence_quote = result["evidence_quote"]
-
         if not isinstance(reasoning, str):
             raise ValueError("Reasoning must be a string.")
-
         if not isinstance(evidence_quote, str):
             raise ValueError("Evidence quote must be a string.")
 
+        return verdict, reasoning, evidence_quote
+
+    def _validate_quote(
+        self,
+        *,
+        claim_text: str,
+        evidence_text: str,
+        clean_title: str,
+        verdict: str,
+        evidence_quote: str,
+    ) -> None:
+        """Validate that any returned evidence_quote is verbatim, substantive, and claim-relevant."""
         if verdict in ("SUPPORTED", "CONTRADICTED") and not evidence_quote.strip():
-            raise ValueError(f"Qwen returned empty evidence_quote for {verdict} verdict.")
+            raise _QuoteValidationError(
+                f"Qwen returned empty evidence_quote for {verdict} verdict."
+            )
 
         if evidence_quote:
             normalized_quote = self.normalize_text(evidence_quote)
             normalized_evidence = self.normalize_text(evidence_text)
 
             if normalized_quote not in normalized_evidence:
-                raise ValueError("Qwen returned a quotation not found in source evidence.")
+                raise _QuoteValidationError(
+                    "Qwen returned a quotation not found in source evidence."
+                )
 
             if verdict in ("SUPPORTED", "CONTRADICTED"):
                 if not is_substantive_quote(evidence_quote):
-                    raise ValueError(
+                    raise _QuoteValidationError(
                         "Qwen returned a non-substantive or navigation quotation."
                     )
-                if not is_quote_relevant_to_claim(claim_text, evidence_quote):
+                if not is_quote_relevant_to_claim(
+                    claim_text, evidence_quote, source_title=clean_title
+                ):
                     sim_score = self._quote_similarity(claim_text, evidence_quote)
                     if not is_quote_relevant_to_claim(
-                        claim_text, evidence_quote, similarity_score=sim_score
+                        claim_text,
+                        evidence_quote,
+                        similarity_score=sim_score,
+                        source_title=clean_title,
                     ):
-                        raise ValueError(
+                        raise _QuoteValidationError(
                             "Qwen returned an evidence_quote unrelated to the claim."
                         )
 
-        verified_output = {
-            "verdict": verdict,
-            "reasoning": reasoning,
-            "evidence_quote": evidence_quote,
-            "status": "completed"
-        }
-        self._verification_cache[cache_key] = dict(verified_output)
-        return verified_output
+    @staticmethod
+    def _build_corrective_retry_prompt(
+        *,
+        claim_text: str,
+        focused_evidence: str,
+        clean_title: str,
+        previous_verdict: str,
+        previous_quote: str,
+        failure_reason: str,
+    ) -> str:
+        """Build a strict one-shot retry prompt after a quotation validation failure."""
+        title_block = (
+            f"        SOURCE TITLE (context only; do NOT quote the title):\n        {clean_title}\n\n"
+            if clean_title
+            else ""
+        )
+        return f"""
+        PREVIOUS VERIFICATION ERROR:
+        Your previous response ({previous_verdict}) failed quotation validation: {failure_reason}
+        Previous invalid evidence_quote: {previous_quote!r}
+
+        CORRECTIVE INSTRUCTIONS:
+        - Copy ONE single contiguous verbatim sentence or dateline directly from SOURCE EVIDENCE below that specifically supports or contradicts the CLAIM.
+        - Do NOT leave "evidence_quote" empty for SUPPORTED or CONTRADICTED.
+        - Do NOT paraphrase, combine non-adjacent text, use "..." splicing, or quote only a page title or section heading.
+        - If no single verbatim sentence in SOURCE EVIDENCE proves or contradicts the specific claim facts, return "verdict": "INSUFFICIENT_EVIDENCE" and "evidence_quote": "".
+
+{title_block}        CLAIM:
+        {claim_text}
+
+        SOURCE EVIDENCE:
+        {focused_evidence}
+        """
 
     def evaluate_entailment(self, claim: Dict[str, Any], source: Dict[str, Any]) -> Dict[str, Any]:
         """

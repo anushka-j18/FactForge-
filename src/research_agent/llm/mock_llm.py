@@ -31,7 +31,35 @@ class MockLLMClient(BaseLLMClient):
         q = match.group(1).strip() if match else prompt.strip()
         q_lower = q.lower()
 
-        if any(term in q_lower for term in ["release date", "what year", "who founded", "when was"]):
+        has_date_term = any(
+            term in q_lower
+            for term in ["release date", "what year", "who founded", "when was", "officially released"]
+        )
+        has_compound_connector = any(
+            sep in q_lower for sep in [" and ", " as well as ", " along with "]
+        )
+        if has_date_term and has_compound_connector and any(
+            term in q_lower
+            for term in [
+                "feature",
+                "features",
+                "architecture",
+                "benchmark",
+                "capabilities",
+                "changes",
+                "introduced",
+            ]
+        ):
+            topic = re.sub(r"^.*?\b(?:in|of|for)\s+", "", q, flags=re.IGNORECASE)
+            topic = topic.split(",")[0].split(" and ")[0].strip(" ?.") or q.strip(" ?.")
+            return {
+                "sub_questions": [
+                    f"What are the major features and changes introduced in {topic}?",
+                    f"When was {topic} officially released?",
+                ]
+            }
+
+        if has_date_term and not has_compound_connector:
             return {
                 "sub_questions": [q]
             }

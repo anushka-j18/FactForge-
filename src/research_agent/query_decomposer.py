@@ -15,8 +15,9 @@ Your task is to analyze a user's question and decompose it into 1 to 6 focused, 
 STRICT RULES:
 1. If the question is broad or comparative (e.g., "Is PostgreSQL or MongoDB better for SaaS?"), decompose it into 3 to 5 distinct, technical sub-questions.
 2. EDGE CASE RULE: If the question is ALREADY narrow, simple, or asks for a single specific fact (e.g., "What is the release date of PostgreSQL 16?"), DO NOT force a split. Return exactly ONE sub-question.
-3. Every sub-question must be self-contained and search-engine friendly.
-4. Output MUST be valid JSON adhering strictly to:
+3. MIXED FACET RULE: If the question combines distinct intents (e.g., major features AND official release date), split it cleanly into separate single-facet sub-questions (one focused on features/changes, one focused on release date/timeline) rather than merging unrelated facets into one vague question.
+4. Every sub-question must be self-contained and search-engine friendly.
+5. Output MUST be valid JSON adhering strictly to:
    {
      "sub_questions": ["sub_question_1", "sub_question_2"]
    }
