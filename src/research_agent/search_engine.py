@@ -3,8 +3,9 @@
 from __future__ import annotations
 import logging
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timezone
+from urllib.parse import urlparse, urlunparse
 
 try:
     from ddgs import DDGS
@@ -30,12 +31,32 @@ from .scraper import ContentScraper
 logger = logging.getLogger(__name__)
 
 
+def normalize_url(url: str) -> str:
+    """Normalize a URL for deduplication while preserving query parameters."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/") or "/" if parsed.path else ""
+    return urlunparse((scheme, netloc, path, parsed.params, parsed.query, ""))
+
+
 class DuckDuckGoSearcher:
     """Executes live web searches via DuckDuckGo and enforces domain diversity."""
 
-    def __init__(self, scraper: Optional[ContentScraper] = None, max_per_domain: int = 2):
+    def __init__(
+        self,
+        scraper: Optional[ContentScraper] = None,
+        max_per_domain: int = 2,
+        search_retries: int = 2,
+    ):
         self.scraper = scraper or ContentScraper()
         self.max_per_domain = max_per_domain
+        self.search_retries = max(1, int(search_retries))
+        self._scrape_cache: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]] = {}
+        self._search_cache: Dict[str, Tuple[List[dict], bool]] = {}
 
     def clean_search_query(self, query: str) -> str:
         """Strips conversational fluff words and front-loads primary entities for targeted technical retrieval."""
@@ -71,24 +92,40 @@ class DuckDuckGoSearcher:
             return " ".join(ordered_words)
         return query
 
-    def search_query(self, query: str, max_results: int = 10, retries: int = 3) -> List[dict]:
-        """Queries DuckDuckGo with exponential backoff retry logic."""
+    def search_query(self, query: str, max_results: int = 10, retries: Optional[int] = None) -> List[dict]:
+        """Queries DuckDuckGo with bounded retry/backoff and query-level caching."""
         if DDGS is None:
             logger.error("ddgs or duckduckgo_search is not installed.")
             return []
 
-        for attempt in range(1, retries + 1):
+        cache_key = (query or "").strip().lower()
+        if cache_key and cache_key in self._search_cache:
+            cached_results, is_exhausted = self._search_cache[cache_key]
+            if is_exhausted or len(cached_results) >= max_results:
+                return list(cached_results)[:max_results]
+
+        max_attempts = max(1, self.search_retries if retries is None else int(retries))
+        for attempt in range(1, max_attempts + 1):
             try:
                 with DDGS() as ddgs:
                     results = list(ddgs.text(query, max_results=max_results))
                     if results:
+                        if cache_key:
+                            self._search_cache[cache_key] = (list(results), len(results) < max_results)
                         return results
             except Exception as e:
-                wait_time = 1.5 ** attempt
-                logger.warning(f"DuckDuckGo search attempt {attempt} failed: {e}. Backing off {wait_time:.1f}s")
-                time.sleep(wait_time)
+                if attempt < max_attempts:
+                    wait_time = min(1.25 ** attempt, 2.0)
+                    logger.warning(
+                        f"DuckDuckGo search attempt {attempt}/{max_attempts} failed: {e}. Backing off {wait_time:.1f}s"
+                    )
+                    time.sleep(wait_time)
+                else:
+                    logger.warning(f"DuckDuckGo search attempt {attempt}/{max_attempts} failed: {e}.")
 
-        logger.error(f"Failed to retrieve results for query: '{query}' after {retries} attempts.")
+        logger.warning(f"No usable search results for query: '{query}' after {max_attempts} attempt(s).")
+        if cache_key:
+            self._search_cache[cache_key] = ([], True)
         return []
 
     def filter_by_domain_diversity(self, raw_results: List[dict], target_n: int) -> List[dict]:
@@ -110,6 +147,9 @@ class DuckDuckGoSearcher:
 
             domain = self.scraper.extract_domain(url)
             if not domain:
+                continue
+
+            if callable(getattr(self.scraper, "is_url_unavailable", None)) and self.scraper.is_url_unavailable(url):
                 continue
 
             # Filter out non-technical utility, grammar, forum, and adult sites
@@ -145,7 +185,7 @@ class DuckDuckGoSearcher:
             logger.warning(f"No search results returned for: {sub_question}")
             return []
 
-        diverse_candidates = self.filter_by_domain_diversity(raw_results, target_n=n)
+        diverse_candidates = self.filter_by_domain_diversity(raw_results, target_n=len(raw_results))
 
         sources: List[Source] = []
         idx = start_index
@@ -154,8 +194,14 @@ class DuckDuckGoSearcher:
             url = candidate.get("href", "")
             snippet_title = candidate.get("title", "")
             domain = self.scraper.extract_domain(url)
+            cache_key = normalize_url(url) or url
 
-            title, raw_text, published_date = self.scraper.scrape_url(url)
+            if cache_key in self._scrape_cache:
+                title, raw_text, published_date = self._scrape_cache[cache_key]
+            else:
+                title, raw_text, published_date = self.scraper.scrape_url(url)
+                if raw_text and len(raw_text.strip()) >= 80:
+                    self._scrape_cache[cache_key] = (title, raw_text, published_date)
 
             if not raw_text or len(raw_text.strip()) < 80:
                 continue

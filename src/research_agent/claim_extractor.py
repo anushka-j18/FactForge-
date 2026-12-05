@@ -36,14 +36,16 @@ class ClaimExtractor:
     """Extracts atomic, grounded factual claims from Source documents."""
 
     def __init__(self, llm_client: Optional[BaseLLMClient] = None):
+        self.last_error: Optional[str] = None
         if llm_client is not None:
             self.llm = llm_client
         else:
             ollama = OllamaClient()
-            if ollama.is_available():
+            ready, reason = ollama.validate_ready()
+            if ready:
                 self.llm = ollama
             else:
-                logger.info("Local Ollama not reachable; falling back to MockLLMClient.")
+                logger.info(f"Local Ollama unavailable ({reason}); falling back to MockLLMClient.")
                 self.llm = MockLLMClient()
 
     def is_boilerplate_or_title(self, text: str, source: Source) -> bool:
@@ -91,7 +93,8 @@ class ClaimExtractor:
         source: Source,
         sub_question: str,
         sub_question_id: str = "SUB-001",
-        claim_start_idx: int = 1
+        claim_start_idx: int = 1,
+        max_claims: Optional[int] = None,
     ) -> List[Claim]:
         """Extracts atomic claims from a Source object."""
         if not source.raw_text or len(source.raw_text.strip()) < 50:
@@ -108,17 +111,28 @@ Passage:
 
 Extract the atomic claims and exact quotes answering this sub-question as JSON:"""
 
+        self.last_error = None
         try:
             result = self.llm.generate_json(user_prompt, system_prompt=CLAIM_EXTRACTION_SYSTEM_PROMPT)
             raw_claims = result.get("claims", [])
+            if not isinstance(raw_claims, list):
+                self.last_error = f"Extractor LLM returned non-list 'claims' field ({type(raw_claims).__name__})."
+                return []
         except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             logger.error(f"Error calling LLM for claim extraction on {source.source_id}: {e}")
             return []
 
         validated_claims: List[Claim] = []
         idx = claim_start_idx
+        rejected_ungrounded = 0
+        rejected_semantic = 0
+        rejected_offtopic = 0
 
         for item in raw_claims:
+            if max_claims is not None and len(validated_claims) >= max_claims:
+                break
+
             claim_text = item.get("claim", "").strip()
             exact_quote = item.get("quote", "").strip()
 
@@ -142,7 +156,8 @@ Extract the atomic claims and exact quotes answering this sub-question as JSON:"
             # If the quote does not physically exist in the source text, DISCARD the claim entirely!
             is_grounded = self.verify_quote_grounding(exact_quote, source.raw_text)
             if not is_grounded:
-                logger.warning(f"Discarding ungrounded/hallucinated claim: '{claim_text}' (quote not found in {source.source_id})")
+                rejected_ungrounded += 1
+                logger.debug(f"Discarding ungrounded claim on {source.source_id}: '{claim_text}'")
                 continue
 
             # Semantic Grounding: Quote must share meaningful words with the claim (prevents disconnected quote pairs)
@@ -150,7 +165,8 @@ Extract the atomic claims and exact quotes answering this sub-question as JSON:"
             claim_tokens = {w.lower() for w in re.findall(r'\b[a-zA-Z]{3,}\b', claim_text)} - stop_words
             quote_tokens = {w.lower() for w in re.findall(r'\b[a-zA-Z]{3,}\b', exact_quote)} - stop_words
             if claim_tokens and quote_tokens and not (claim_tokens & quote_tokens):
-                logger.warning(f"Discarding claim with zero semantic overlap to quote: '{claim_text}' vs quote '{exact_quote}'")
+                rejected_semantic += 1
+                logger.debug(f"Discarding semantic-mismatch claim on {source.source_id}: '{claim_text}'")
                 continue
 
             # Topic Relevance Guard: Claim must relate to the sub-question topic (prevents off-topic grammar/YouTube claims)
@@ -162,7 +178,8 @@ Extract the atomic claims and exact quotes answering this sub-question as JSON:"
             }
             sub_q_tokens = {w.lower() for w in re.findall(r'\b[a-zA-Z]{3,}\b', sub_question)} - sub_q_stop
             if sub_q_tokens and claim_tokens and not (claim_tokens & sub_q_tokens):
-                logger.warning(f"Discarding off-topic claim unrelated to sub-question: '{claim_text}' (sub-q: '{sub_question}')")
+                rejected_offtopic += 1
+                logger.debug(f"Discarding off-topic claim on {source.source_id}: '{claim_text}'")
                 continue
 
             claim = Claim(
@@ -175,6 +192,14 @@ Extract the atomic claims and exact quotes answering this sub-question as JSON:"
             )
             validated_claims.append(claim)
             idx += 1
+
+        total_rejected = rejected_ungrounded + rejected_semantic + rejected_offtopic
+        if total_rejected:
+            logger.debug(
+                f"Extraction summary for {source.source_id} ({sub_question_id}): "
+                f"kept={len(validated_claims)}, discarded={total_rejected} "
+                f"(ungrounded={rejected_ungrounded}, semantic={rejected_semantic}, off_topic={rejected_offtopic})."
+            )
 
         return validated_claims
 

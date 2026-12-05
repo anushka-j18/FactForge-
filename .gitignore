@@ -8,6 +8,7 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 report.json
+reports/
 *.egg-info/
 dist/
 build/

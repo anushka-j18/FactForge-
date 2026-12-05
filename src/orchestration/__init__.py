@@ -1,5 +1,6 @@
 from .confidence import ConfidenceScorer
 from .orchestrator import FactForgeOrchestrator
+from .report_exporter import ReportExporter
 from .research_agent_adapter import ResearchAgentProvider
 from .research_provider import (
     NullResearchProvider,
@@ -8,6 +9,7 @@ from .research_provider import (
 )
 from .retry_router import RetryNotEligibleError, RetryRouter
 from .schemas import (
+    ClaimEvidenceEntry,
     ClaimLifecycleState,
     ConfidenceBreakdown,
     ConfidenceScore,
@@ -21,9 +23,12 @@ from .schemas import (
     RetryReason,
     RetryRequest,
     RetryResult,
+    SourceCitationEntry,
     StateTransitionRecord,
     SubQuestionReport,
     SynthesizedReport,
+    UnresolvedClaimEntry,
+    VerifiedEvidenceEntry,
 )
 from .state_machine import (
     ClaimStateMachine,
@@ -33,6 +38,7 @@ from .state_machine import (
 from .synthesizer import CitationGroundingError, ReportSynthesizer
 
 __all__ = [
+    "ClaimEvidenceEntry",
     "ClaimLifecycleState",
     "CitationGroundingError",
     "ClaimStateMachine",
@@ -45,6 +51,7 @@ __all__ = [
     "NullResearchProvider",
     "OrchestratedClaimResult",
     "OrchestrationRunResult",
+    "ReportExporter",
     "ReportSynthesizer",
     "ResearchAgentProvider",
     "ResearchProvider",
@@ -57,9 +64,12 @@ __all__ = [
     "RetryRequest",
     "RetryResult",
     "RetryRouter",
+    "SourceCitationEntry",
     "StateTransitionRecord",
     "StaticFixtureResearchProvider",
     "SubQuestionReport",
     "SynthesizedReport",
     "TransitionLogger",
+    "UnresolvedClaimEntry",
+    "VerifiedEvidenceEntry",
 ]

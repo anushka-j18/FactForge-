@@ -40,9 +40,14 @@ class QwenModel:
 
         # Option 2: Load the model
         elif model is None and tokenizer is None:
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                model_name
-            )
+            try:
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    model_name
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to load tokenizer for Qwen model '{model_name}': {exc}"
+                ) from exc
 
             quantization_config = None
 
@@ -79,10 +84,15 @@ class QwenModel:
                     quantization_config
                 )
 
-            self.model = AutoModelForCausalLM.from_pretrained(
-                model_name,
-                **model_kwargs
-            )
+            try:
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model_name,
+                    **model_kwargs
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to load Qwen model '{model_name}': {exc}"
+                ) from exc
 
         else:
             raise ValueError(

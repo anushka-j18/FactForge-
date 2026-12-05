@@ -27,15 +27,18 @@ class QueryDecomposer:
     """Decomposes complex user queries into sub-questions using local LLM."""
 
     def __init__(self, llm_client: Optional[BaseLLMClient] = None):
+        self.last_error: Optional[str] = None
+        self.last_used_fallback: bool = False
         if llm_client is not None:
             self.llm = llm_client
         else:
-            # Try connecting to local Ollama; if offline, fallback to MockLLM
+            # Try connecting to local Ollama; if offline, validate_ready fails and falls back to MockLLM
             ollama = OllamaClient()
-            if ollama.is_available():
+            ready, reason = ollama.validate_ready()
+            if ready:
                 self.llm = ollama
             else:
-                logger.info("Local Ollama not reachable; falling back to MockLLMClient.")
+                logger.info(f"Local Ollama unavailable ({reason}); falling back to MockLLMClient.")
                 self.llm = MockLLMClient()
 
     def is_narrow_question(self, question: str) -> bool:
@@ -95,6 +98,8 @@ class QueryDecomposer:
 
     def decompose(self, question: str) -> List[str]:
         """Decomposes question into 1 to 6 sub-questions."""
+        self.last_error = None
+        self.last_used_fallback = False
         question_clean = question.strip()
         if not question_clean:
             return []
@@ -127,9 +132,12 @@ JSON Response:"""
                             cleaned.append(resolved)
                 if cleaned:
                     return cleaned[:6]
+            self.last_error = "LLM returned empty or invalid 'sub_questions' list."
         except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             logger.warning(f"Error during LLM query decomposition: {e}. Falling back to original question.")
 
+        self.last_used_fallback = True
         return [question_clean]
 
 

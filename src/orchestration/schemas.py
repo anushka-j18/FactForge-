@@ -194,11 +194,21 @@ class ConfidenceScore(BaseModel):
     breakdown: ConfidenceBreakdown
 
 
+class VerifiedEvidenceEntry(BaseModel):
+    source_id: str = Field(min_length=1)
+    relation: Literal["support", "contradict", "unrelated"]
+    verdict: str = ""
+    evidence_quote: str = ""
+    reasoning: str = ""
+    attempt_number: int = Field(default=0, ge=0)
+
+
 class OrchestratedClaimResult(BaseModel):
     claim_id: str = Field(min_length=1)
     sub_question_id: str = Field(min_length=1)
     claim_text: str = Field(min_length=1)
     origin_source_id: str = Field(min_length=1)
+    alternate_origin_source_ids: List[str] = Field(default_factory=list)
     final_state: ClaimLifecycleState
     effective_status: Literal[
         "supported", "partially_supported", "contradicted", "unsupported", "failed"
@@ -208,6 +218,7 @@ class OrchestratedClaimResult(BaseModel):
     supporting_sources: List[str] = Field(default_factory=list)
     contradicting_sources: List[str] = Field(default_factory=list)
     unrelated_sources: List[str] = Field(default_factory=list)
+    verified_evidence: List[VerifiedEvidenceEntry] = Field(default_factory=list)
     dispatched_retries: int = Field(default=0, ge=0, le=2)
     retry_history: List[RetryResult] = Field(default_factory=list)
     confidence: ConfidenceScore
@@ -231,6 +242,52 @@ class SubQuestionReport(BaseModel):
     cited_source_ids: List[str] = Field(default_factory=list)
 
 
+class ClaimEvidenceEntry(BaseModel):
+    claim_id: str = Field(min_length=1)
+    sub_question_id: str = Field(min_length=1)
+    claim_text: str
+    origin_source_id: str = Field(min_length=1)
+    alternate_origin_source_ids: List[str] = Field(default_factory=list)
+    effective_status: Literal[
+        "supported", "partially_supported", "contradicted", "unsupported", "failed"
+    ]
+    final_state: str
+    confidence_score: float = Field(ge=0.0, le=1.0)
+    confidence_label: Literal["HIGH", "MEDIUM", "LOW"]
+    confidence_basis: str
+    supporting_source_ids: List[str] = Field(default_factory=list)
+    contradicting_source_ids: List[str] = Field(default_factory=list)
+    unrelated_source_ids: List[str] = Field(default_factory=list)
+    verified_evidence: List[VerifiedEvidenceEntry] = Field(default_factory=list)
+    dispatched_retries: int = Field(default=0, ge=0)
+    exhaustion_reason: Optional[str] = None
+    evaluation_error_count: int = Field(default=0, ge=0)
+
+
+class SourceCitationEntry(BaseModel):
+    source_id: str = Field(min_length=1)
+    title: str = ""
+    domain: str = ""
+    url: str = ""
+    published_date: Optional[str] = None
+    is_independent: Optional[bool] = None
+    cited_by_claims: List[str] = Field(default_factory=list)
+
+
+class UnresolvedClaimEntry(BaseModel):
+    claim_id: str = Field(min_length=1)
+    sub_question_id: str = Field(min_length=1)
+    claim_text: str
+    effective_status: str
+    final_state: str
+    confidence_score: float = Field(ge=0.0, le=1.0)
+    confidence_label: Literal["HIGH", "MEDIUM", "LOW"]
+    reasons: List[str] = Field(default_factory=list)
+    supporting_source_ids: List[str] = Field(default_factory=list)
+    contradicting_source_ids: List[str] = Field(default_factory=list)
+    evaluation_error_count: int = Field(default=0, ge=0)
+
+
 class SynthesizedReport(BaseModel):
     original_query: str
     executive_summary: str
@@ -241,6 +298,13 @@ class SynthesizedReport(BaseModel):
     cited_source_ids: List[str] = Field(default_factory=list)
     synthesis_mode: Literal["qwen", "deterministic_fallback", "mock"]
     limitations: List[str] = Field(default_factory=list)
+    overall_verification_outcome: Dict[str, Any] = Field(default_factory=dict)
+    key_findings: List[str] = Field(default_factory=list)
+    claim_evidence: List[ClaimEvidenceEntry] = Field(default_factory=list)
+    source_citations: List[SourceCitationEntry] = Field(default_factory=list)
+    confidence_assessment: Dict[str, Any] = Field(default_factory=dict)
+    unresolved_claims: List[UnresolvedClaimEntry] = Field(default_factory=list)
+    formatted_report: str = ""
 
 
 class OrchestrationRunResult(BaseModel):
@@ -256,3 +320,7 @@ class OrchestrationRunResult(BaseModel):
     unresolved_retry_queue: List[Dict[str, Any]] = Field(default_factory=list)
     synthesized_report: Optional[SynthesizedReport] = None
     summary: Dict[str, Any] = Field(default_factory=dict)
+    sub_questions: List[Dict[str, Any]] = Field(default_factory=list)
+    sources_metadata: List[Dict[str, Any]] = Field(default_factory=list)
+    extracted_claims_metadata: List[Dict[str, Any]] = Field(default_factory=list)
+    models_used: Dict[str, Any] = Field(default_factory=dict)

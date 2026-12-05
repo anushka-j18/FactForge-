@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from src.orchestration import OrchestrationRunResult
+from src.orchestration import OrchestrationRunResult, ReportExporter
 from src.pipeline import FactForgePipeline
 
 
@@ -100,6 +100,35 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable report synthesis when --orchestrate is set.",
     )
+    parser.add_argument(
+        "--report-dir",
+        type=Path,
+        default=None,
+        help="Root directory for unique per-run report folders (default: ./reports).",
+    )
+    parser.add_argument(
+        "--no-save-report",
+        action="store_true",
+        help="Skip saving per-run Markdown/JSON/PDF artifacts into ./reports/<run_id>/.",
+    )
+    parser.add_argument(
+        "--max-claims-per-subquestion",
+        type=int,
+        default=5,
+        help="Maximum extracted claims retained per sub-question (default: 5).",
+    )
+    parser.add_argument(
+        "--max-sources-per-claim",
+        type=int,
+        default=4,
+        help="Maximum semantically relevant independent sources verified per claim (default: 4).",
+    )
+    parser.add_argument(
+        "--search-retries",
+        type=int,
+        default=2,
+        help="Maximum DuckDuckGo search retry attempts per query (default: 2).",
+    )
     return parser
 
 
@@ -160,7 +189,10 @@ def print_summary(report: Dict[str, Any]) -> None:
     )
 
 
-def print_orchestrated_summary(result: OrchestrationRunResult) -> None:
+def print_orchestrated_summary(
+    result: OrchestrationRunResult,
+    artifact_info: Optional[Dict[str, Any]] = None,
+) -> None:
     print("=" * 64)
     print(f"FactForge Orchestrated Verification ({result.mode} mode)")
     print("=" * 64)
@@ -173,8 +205,17 @@ def print_orchestrated_summary(result: OrchestrationRunResult) -> None:
         f"resolution_status={summary.get('resolution_status', 'unknown')}, "
         f"verification_succeeded={summary.get('verification_succeeded', False)}, "
         f"unresolved_contradictions={summary.get('has_unresolved_contradictions', False)}, "
-        f"exhausted_retries={summary.get('has_exhausted_retries', False)}"
+        f"exhausted_retries={summary.get('has_exhausted_retries', False)}, "
+        f"unanswered_sub_questions={summary.get('unanswered_sub_questions', 0)}, "
+        f"evaluation_errors={summary.get('total_evaluation_errors', 0)}"
     )
+
+    models_used = result.models_used or summary.get("models_used") or {}
+    if models_used:
+        print("-" * 64)
+        print("Models Used:")
+        for key, val in models_used.items():
+            print(f"  - {key}: {val}")
 
     validation = result.validation
     val_summary = validation.get("summary", {})
@@ -192,24 +233,57 @@ def print_orchestrated_summary(result: OrchestrationRunResult) -> None:
         if result.synthesized_report is not None:
             print("-" * 64)
             print(f"Executive Summary: {result.synthesized_report.executive_summary}")
+        if artifact_info:
+            print("-" * 64)
+            print(f"Saved Diagnostic Report Artifacts (Run ID: {artifact_info['run_id']}):")
+            print(f"  Markdown: {artifact_info['markdown_path']}")
+            print(f"  JSON    : {artifact_info['json_path']}")
+            if artifact_info.get("pdf_path"):
+                print(f"  PDF     : {artifact_info['pdf_path']}")
         return
+
+    src_url_map = {
+        str(s.get("source_id", "")): str(s.get("url", ""))
+        for s in result.sources_metadata
+        if isinstance(s, dict)
+    }
 
     print(
         f"Sources   : {result.independent_sources_count}/{result.total_sources} "
         f"independent {result.independent_source_ids}"
     )
-    print("-" * 64)
 
+    if result.synthesized_report is not None and result.synthesized_report.sub_question_reports:
+        print("-" * 64)
+        print("Sub-Questions:")
+        for sqr in result.synthesized_report.sub_question_reports:
+            print(
+                f"  [{sqr.sub_question_id}] ({sqr.overall_status.upper()} | "
+                f"avg_conf={sqr.average_confidence:.2f}) {sqr.question_text}"
+            )
+
+    print("-" * 64)
+    print("Claim Verification Results:")
     for claim in result.claims:
+        sup_fmt = [
+            f"{sid} ({src_url_map[sid]})" if src_url_map.get(sid) else sid
+            for sid in claim.supporting_sources
+        ]
+        con_fmt = [
+            f"{sid} ({src_url_map[sid]})" if src_url_map.get(sid) else sid
+            for sid in claim.contradicting_sources
+        ]
         print(
             f"[{claim.claim_id}] ({claim.effective_status.upper()} | "
+            f"subq={claim.sub_question_id} | "
             f"state={claim.final_state.value} | "
-            f"confidence={claim.confidence.score:.2f} {claim.confidence.label} | "
+            f"confidence={claim.confidence.score:.2f} {claim.confidence.label} "
+            f"[{claim.confidence.breakdown.confidence_basis}] | "
             f"retries={claim.dispatched_retries}) {claim.claim_text}"
         )
         print(
-            f"   support={claim.supporting_sources} | "
-            f"contradict={claim.contradicting_sources} | "
+            f"   support={sup_fmt} | "
+            f"contradict={con_fmt} | "
             f"unrelated={claim.unrelated_sources}"
         )
         for err in claim.evaluation_errors:
@@ -236,8 +310,11 @@ def print_orchestrated_summary(result: OrchestrationRunResult) -> None:
             print("  Unresolved Conflicts:")
             for conflict in result.synthesized_report.unresolved_conflicts:
                 print(f"    * {conflict}")
+        if result.synthesized_report.limitations:
+            print("  Limitations:")
+            for lim in result.synthesized_report.limitations:
+                print(f"    - {lim}")
 
-    summary = result.summary
     print("-" * 64)
     print(
         "Summary: "
@@ -250,6 +327,18 @@ def print_orchestrated_summary(result: OrchestrationRunResult) -> None:
         f"retries={summary.get('total_dispatched_retries', 0)}, "
         f"transitions={summary.get('transition_count', len(result.transition_log))}"
     )
+    if summary.get("pipeline_completed") and not summary.get("verification_succeeded"):
+        print(
+            "[NOTICE] Verification completed with unresolved or incomplete items "
+            f"(resolution_status={summary.get('resolution_status')})."
+        )
+    if artifact_info:
+        print("-" * 64)
+        print(f"Saved Report Artifacts (Run ID: {artifact_info['run_id']}):")
+        print(f"  Markdown: {artifact_info['markdown_path']}")
+        print(f"  JSON    : {artifact_info['json_path']}")
+        if artifact_info.get("pdf_path"):
+            print(f"  PDF     : {artifact_info['pdf_path']}")
 
 
 def _emit_orchestrated_output(
@@ -262,10 +351,17 @@ def _emit_orchestrated_output(
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
+    artifact_info: Optional[Dict[str, Any]] = None
+    if not getattr(args, "no_save_report", False):
+        artifact_info = ReportExporter.export(
+            orchestrated,
+            report_dir=getattr(args, "report_dir", None),
+        )
+
     if args.print_json:
         print(json.dumps(payload, indent=2))
     else:
-        print_orchestrated_summary(orchestrated)
+        print_orchestrated_summary(orchestrated, artifact_info=artifact_info)
 
     return 0 if orchestrated.status == "completed" else 1
 
@@ -279,24 +375,47 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.sources_per_subquestion is not None and args.sources_per_subquestion < 1:
         parser.error("--sources-per-subquestion must be at least 1.")
+    if args.max_claims_per_subquestion < 1:
+        parser.error("--max-claims-per-subquestion must be at least 1.")
+    if args.max_sources_per_claim < 1:
+        parser.error("--max-sources-per-claim must be at least 1.")
+    if args.search_retries < 1:
+        parser.error("--search-retries must be at least 1.")
 
-    pipeline = FactForgePipeline.from_config(
-        model_name=args.model,
-        use_mock=args.mock,
-        load_in_4bit=args.load_in_4bit,
-        similarity_threshold=args.similarity_threshold,
-    )
+    def _progress(msg: str) -> None:
+        if not args.print_json:
+            print(f"[FactForge] {msg}", file=sys.stderr, flush=True)
+
+    try:
+        pipeline = FactForgePipeline.from_config(
+            model_name=args.model,
+            use_mock=args.mock,
+            load_in_4bit=args.load_in_4bit,
+            similarity_threshold=args.similarity_threshold,
+        )
+    except RuntimeError as exc:
+        print(f"[ERROR] Failed to initialize FactForge models: {exc}", file=sys.stderr)
+        return 1
 
     if args.query is not None:
         if not args.query.strip():
             parser.error("--query cannot be empty.")
-        orchestrated = pipeline.run_from_query(
-            args.query,
-            sources_per_sub_question=args.sources_per_subquestion,
-            max_retries=args.max_retries,
-            synthesize=not args.no_synthesis,
-            use_mock=args.mock,
-        )
+        try:
+            orchestrated = pipeline.run_from_query(
+                args.query,
+                sources_per_sub_question=args.sources_per_subquestion,
+                max_retries=args.max_retries,
+                synthesize=not args.no_synthesis,
+                use_mock=args.mock,
+                require_live_research_llm=not args.mock,
+                max_claims_per_subquestion=args.max_claims_per_subquestion,
+                max_sources_per_claim=args.max_sources_per_claim,
+                search_retries=args.search_retries,
+                progress_callback=_progress,
+            )
+        except RuntimeError as exc:
+            print(f"[ERROR] Live pipeline could not start: {exc}", file=sys.stderr)
+            return 1
         return _emit_orchestrated_output(orchestrated, args)
 
     input_path = args.input if args.input is not None else DEFAULT_INPUT
@@ -306,6 +425,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             input_path,
             max_retries=args.max_retries,
             synthesize=not args.no_synthesis,
+            max_sources_per_claim=args.max_sources_per_claim,
+            progress_callback=_progress,
         )
         return _emit_orchestrated_output(orchestrated, args)
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 import torch
@@ -145,8 +145,50 @@ class FactForgePipeline:
             qwen_model=qwen_model,
             similarity_model_name=similarity_model_name,
         )
+        self.similarity_model_name = similarity_model_name
         self.similarity_threshold = similarity_threshold
         self.mode = mode
+
+    def _describe_models_used(
+        self,
+        *,
+        result: Optional[OrchestrationRunResult] = None,
+        research_llm: str = "pre-supplied input (no research agent executed)",
+        search_engine: str = "pre-supplied input",
+    ) -> Dict[str, Any]:
+        is_mock_ver = self.mode == "mock" or isinstance(self.verifier.qwen, MockQwenModel)
+        ver_model = (
+            "MockQwenModel (offline-heuristic)"
+            if is_mock_ver
+            else str(getattr(self.verifier.qwen, "model_name", self.mode))
+        )
+        sim_model = str(
+            getattr(
+                self.verifier.independence_filter,
+                "model_name",
+                self.similarity_model_name,
+            )
+        )
+        if result is not None and result.synthesized_report is not None:
+            synth_mode = result.synthesized_report.synthesis_mode
+            if synth_mode == "qwen":
+                synth_model = f"{ver_model} (mode=qwen)"
+            elif synth_mode == "deterministic_fallback":
+                synth_model = f"deterministic_fallback (fallback from {ver_model})"
+            else:
+                synth_model = "mock (deterministic)"
+        elif result is not None:
+            synth_model = "disabled"
+        else:
+            synth_model = "not_executed"
+
+        return {
+            "research_llm": research_llm,
+            "search_engine": search_engine,
+            "verification_model": ver_model,
+            "synthesis_model": synth_model,
+            "similarity_model": sim_model,
+        }
 
     DEFAULT_CUDA_MODEL = "Qwen/Qwen2.5-7B-Instruct"
     DEFAULT_CPU_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -322,6 +364,8 @@ class FactForgePipeline:
         max_retries: int = 2,
         synthesize: bool = True,
         reference_date: Optional[date | datetime] = None,
+        max_sources_per_claim: Optional[int] = 4,
+        progress_callback: Optional[Callable[[str], None]] = None,
     ) -> OrchestrationRunResult:
         """
         Execute the full Track 3 orchestrated pipeline (state machine, bounded
@@ -364,12 +408,18 @@ class FactForgePipeline:
             research_provider=provider,
             similarity_threshold=self.similarity_threshold,
             mode=self.mode,
+            max_sources_per_claim=max_sources_per_claim,
+            progress_callback=progress_callback,
         )
-        return orchestrator.run(
+        result = orchestrator.run(
             research_input,
             synthesize=synthesize,
             reference_date=reference_date,
         )
+        models_used = self._describe_models_used(result=result)
+        result.models_used = models_used
+        result.summary["models_used"] = models_used
+        return result
 
     def run_from_query(
         self,
@@ -381,6 +431,11 @@ class FactForgePipeline:
         synthesize: bool = True,
         reference_date: Optional[date | datetime] = None,
         use_mock: bool = False,
+        require_live_research_llm: bool = False,
+        max_claims_per_subquestion: Optional[int] = 5,
+        max_sources_per_claim: Optional[int] = 4,
+        search_retries: Optional[int] = 2,
+        progress_callback: Optional[Callable[[str], None]] = None,
     ) -> OrchestrationRunResult:
         """
         Execute the full end-to-end runtime path from a natural-language user query:
@@ -407,19 +462,28 @@ class FactForgePipeline:
             agent = ResearchAgent(
                 llm_client=MockLLMClient(),
                 searcher=OfflineFixtureSearcher(),
+                max_claims_per_subquestion=max_claims_per_subquestion,
             )
         else:
-            agent = ResearchAgent()
+            agent = ResearchAgent(
+                require_live_llm=require_live_research_llm,
+                max_claims_per_subquestion=max_claims_per_subquestion,
+                search_retries=search_retries,
+            )
 
         is_mock_research = (
             isinstance(agent.llm, MockLLMClient)
             or type(agent.llm).__name__ == "MockLLMClient"
         )
         is_mock_search = isinstance(agent.searcher, OfflineFixtureSearcher)
+        research_llm_name = str(
+            getattr(agent, "llm_model_name", None)
+            or getattr(agent.llm, "model", type(agent.llm).__name__)
+        )
         research_mode_label = (
             "mock (MockLLMClient)"
             if is_mock_research
-            else f"live ({type(agent.llm).__name__})"
+            else f"live ({type(agent.llm).__name__}:{research_llm_name})"
         )
         if is_mock_search:
             search_mode_label = "offline_fixture (OfflineFixtureSearcher)"
@@ -434,6 +498,8 @@ class FactForgePipeline:
             else f"{verification_mode_label} | research:{research_mode_label}"
         )
 
+        if progress_callback is not None:
+            progress_callback(f"Researching query via {research_mode_label} & {search_mode_label}...")
         try:
             research_output = agent.run(
                 clean_query,
@@ -504,15 +570,33 @@ class FactForgePipeline:
             max_retries=max_retries,
             synthesize=synthesize,
             reference_date=reference_date,
+            max_sources_per_claim=max_sources_per_claim,
+            progress_callback=progress_callback,
         )
 
         result.mode = combined_mode
+        models_used = self._describe_models_used(
+            result=result,
+            research_llm=research_mode_label,
+            search_engine=search_mode_label,
+        )
+        result.models_used = models_used
+        result.summary["models_used"] = models_used
         result.summary["research_mode"] = research_mode_label
         result.summary["search_mode"] = search_mode_label
         result.summary["verification_mode"] = verification_mode_label
         result.summary["is_mock_research"] = is_mock_research
         result.summary["is_mock_search"] = is_mock_search
         result.summary["is_mock_verification"] = is_mock_verification
+
+        research_meta = research_output.metadata if isinstance(research_output.metadata, dict) else {}
+        decomp_fallback = bool(research_meta.get("decomposition_fallback_used", False))
+        decomp_err = research_meta.get("decomposition_error")
+        ext_errors = list(research_meta.get("extraction_errors", []) or [])
+        result.summary["research_decomposition_fallback_used"] = decomp_fallback
+        result.summary["research_decomposition_error"] = decomp_err
+        result.summary["research_extraction_error_count"] = len(ext_errors)
+        result.summary["research_extraction_errors"] = ext_errors
 
         empty_retrieval = (
             len(research_output.sources) == 0
@@ -578,5 +662,19 @@ class FactForgePipeline:
             )
             if mock_note not in result.synthesized_report.limitations:
                 result.synthesized_report.limitations.append(mock_note)
+
+        if result.synthesized_report is not None:
+            if decomp_fallback:
+                decomp_note = (
+                    f"Research query decomposition fell back to original question: {decomp_err or 'LLM error'}."
+                )
+                if decomp_note not in result.synthesized_report.limitations:
+                    result.synthesized_report.limitations.append(decomp_note)
+            if ext_errors:
+                ext_note = (
+                    f"Research claim extraction encountered {len(ext_errors)} LLM error(s) across retrieved sources."
+                )
+                if ext_note not in result.synthesized_report.limitations:
+                    result.synthesized_report.limitations.append(ext_note)
 
         return result

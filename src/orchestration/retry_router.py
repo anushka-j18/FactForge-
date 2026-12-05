@@ -403,13 +403,25 @@ class RetryRouter:
         current_evidence.setdefault("supporting_sources", [])
         current_evidence.setdefault("contradicting_sources", [])
         current_evidence.setdefault("unrelated_sources", [])
+        current_evidence.setdefault("verified_evidence", [])
         current_evidence.setdefault("evaluation_errors", [])
 
+        use_detailed = callable(getattr(self.verifier, "evaluate_entailment", None))
         original_claim_snapshot = deepcopy(claim)
         try:
             for src in net_new_sources:
+                verdict = ""
+                ev_quote = ""
+                reasoning = ""
                 try:
-                    relation = self.verifier.check_entailment(original_claim_snapshot, src)
+                    if use_detailed:
+                        ev_res = self.verifier.evaluate_entailment(original_claim_snapshot, src)
+                        relation = ev_res["relation"]
+                        verdict = str(ev_res.get("verdict", ""))
+                        ev_quote = str(ev_res.get("evidence_quote", ""))
+                        reasoning = str(ev_res.get("reasoning", ""))
+                    else:
+                        relation = self.verifier.check_entailment(original_claim_snapshot, src)
                 except ValueError as exc:
                     relation = "unrelated"
                     current_evidence["evaluation_errors"].append(
@@ -417,6 +429,17 @@ class RetryRouter:
                             "source_id": src.get("source_id"),
                             "attempt_number": next_attempt,
                             "error": str(exc),
+                        }
+                    )
+                else:
+                    current_evidence["verified_evidence"].append(
+                        {
+                            "source_id": str(src.get("source_id", "")),
+                            "relation": relation,
+                            "verdict": verdict,
+                            "evidence_quote": ev_quote,
+                            "reasoning": reasoning,
+                            "attempt_number": next_attempt,
                         }
                     )
 

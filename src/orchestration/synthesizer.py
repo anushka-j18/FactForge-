@@ -9,28 +9,34 @@ from pydantic import ValidationError
 
 from .confidence import ConfidenceScorer
 from .schemas import (
+    ClaimEvidenceEntry,
+    ClaimLifecycleState,
     OrchestratedClaimResult,
+    SourceCitationEntry,
     SubQuestionReport,
     SynthesizedReport,
+    UnresolvedClaimEntry,
 )
 
 
 class CitationGroundingError(ValueError):
-    """Raised when synthesized output cites invalid, unrelated, or misattributed sources."""
+    """Raised when synthesized output cites invalid, unrelated, or misattributed sources or IDs."""
 
 
 SYNTHESIS_SYSTEM_PROMPT = """You are FactForge's evidence-grounded report synthesizer.
 
-Your task is to summarize ONLY the verified claims, confidence scores, and source citations supplied to you.
+Your task is to summarize ONLY the verified claims, confidence scores, sub-questions, and source citations supplied to you.
 
 STRICT RULES:
-1. Do NOT invent claims, source IDs, or URLs.
-2. Do NOT change verification statuses or upgrade unsupported/contradicted claims into supported claims.
-3. Keep supporting citations and contradicting citations clearly distinct.
-4. Do NOT cite unrelated or unavailable source IDs.
-5. Do NOT hide unresolved conflicts or contradicting evidence.
-6. Treat confidence scores as structured evidence heuristics, not factual truth probabilities.
-7. Return ONLY a valid JSON object matching the requested schema.
+1. Closed-world IDs ONLY: Do NOT invent claim IDs (CLM-*), source IDs (SRC-*), sub-question IDs (SUB-*), or URLs. Every ID you output must come verbatim from the supplied allowed lists.
+2. Include EVERY supplied sub_question_id in `sub_question_reports` exactly once, in order, and NEVER add extra sub-question IDs.
+3. For any sub-question whose `overall_status` is `no_claims`, state explicitly that no verified claims were extracted for it and return empty source lists `[]`.
+4. Do NOT change verification statuses or upgrade unsupported, contradicted, or failed claims into supported claims.
+5. Keep supporting citations and contradicting citations clearly distinct.
+6. Do NOT cite unrelated or unavailable source IDs.
+7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations.
+8. Treat confidence scores as structured evidence heuristics, not factual truth probabilities.
+9. Return ONLY a valid JSON object matching the requested schema.
 """
 
 
@@ -42,6 +48,8 @@ class ReportSynthesizer:
     """
 
     _SOURCE_ID_PATTERN = re.compile(r"\bSRC-[A-Za-z0-9_-]+\b")
+    _CLAIM_ID_PATTERN = re.compile(r"\bCLM-[A-Za-z0-9_-]+\b")
+    _SUBQ_ID_PATTERN = re.compile(r"\bSUB-[A-Za-z0-9_-]+\b")
     _SYNTHESIS_MAX_NEW_TOKENS = 1024
 
     @staticmethod
@@ -177,18 +185,20 @@ class ReportSynthesizer:
         sub_questions: List[Dict[str, Any]],
         claims: List[OrchestratedClaimResult],
         source_map: Dict[str, Dict[str, Any]],
+        resolution_summary: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         claims_by_sq: Dict[str, List[OrchestratedClaimResult]] = {}
         for claim in claims:
             claims_by_sq.setdefault(claim.sub_question_id, []).append(claim)
 
         subq_meta: Dict[str, Dict[str, Any]] = {}
+        subq_order: List[str] = []
         all_valid_sup: List[str] = []
         all_valid_con: List[str] = []
 
-        for sq in sub_questions:
-            sq_id = str(sq.get("sub_question_id", ""))
-            sq_text = str(sq.get("question_text", ""))
+        def _register_subq(sq_id: str, sq_text: str) -> None:
+            if not sq_id or sq_id in subq_meta:
+                return
             sq_claims = claims_by_sq.get(sq_id, [])
             sq_sup = self._dedup_preserve(
                 sid
@@ -216,6 +226,7 @@ class ReportSynthesizer:
                 if sq_claims
                 else 0.0
             )
+            subq_order.append(sq_id)
             subq_meta[sq_id] = {
                 "sub_question_id": sq_id,
                 "question_text": sq_text,
@@ -228,6 +239,80 @@ class ReportSynthesizer:
                 "unrelated_ids": sq_unrel,
                 "valid_cited_ids": self._dedup_preserve(sq_sup + sq_con),
             }
+
+        for sq in sub_questions:
+            if not isinstance(sq, dict):
+                continue
+            sq_id = str(sq.get("sub_question_id", "")).strip()
+            sq_text = str(sq.get("question_text", ""))
+            _register_subq(sq_id, sq_text)
+
+        # Defensively preserve any standalone claims whose sub_question_id was omitted from sub_questions
+        for sq_id in claims_by_sq:
+            if sq_id not in subq_meta:
+                _register_subq(sq_id, f"(Sub-question metadata unavailable for {sq_id})")
+
+        status_counts: Dict[str, int] = {
+            "supported": 0,
+            "partially_supported": 0,
+            "contradicted": 0,
+            "unsupported": 0,
+            "failed": 0,
+        }
+        for c in claims:
+            status_counts[c.effective_status] = status_counts.get(c.effective_status, 0) + 1
+
+        unanswered_sq_ids = [
+            sq_id for sq_id in subq_order if subq_meta[sq_id]["overall_status"] == "no_claims"
+        ]
+        claims_with_eval_errors = sum(1 for c in claims if len(c.evaluation_errors) > 0)
+        total_eval_errors = sum(len(c.evaluation_errors) for c in claims)
+        retry_exhausted_count = sum(
+            1
+            for c in claims
+            if c.final_state == ClaimLifecycleState.RETRY_EXHAUSTED
+            or c.exhaustion_reason is not None
+        )
+
+        if resolution_summary is not None:
+            resolved_claims_with_errors = int(
+                resolution_summary.get("claims_with_evaluation_errors", claims_with_eval_errors)
+            )
+            resolved_total_errors = int(
+                resolution_summary.get("total_evaluation_errors", total_eval_errors)
+            )
+            resolved_unanswered_count = int(
+                resolution_summary.get("unanswered_sub_questions", len(unanswered_sq_ids))
+            )
+            resolved_all_claims = bool(resolution_summary.get("all_claims_resolved", False))
+            resolved_status = str(
+                resolution_summary.get("resolution_status", "completed_with_unresolved")
+            )
+            resolved_verification_succeeded = bool(
+                resolution_summary.get("verification_succeeded", resolved_all_claims)
+            )
+        else:
+            has_claims = len(claims) > 0
+            resolved_claims_with_errors = claims_with_eval_errors
+            resolved_total_errors = total_eval_errors
+            resolved_unanswered_count = len(unanswered_sq_ids)
+            resolved_all_claims = (
+                has_claims
+                and retry_exhausted_count == 0
+                and resolved_claims_with_errors == 0
+                and resolved_unanswered_count == 0
+                and all(
+                    c.effective_status in ("supported", "partially_supported")
+                    for c in claims
+                )
+            )
+            if not has_claims:
+                resolved_status = "incomplete"
+            elif resolved_all_claims:
+                resolved_status = "resolved"
+            else:
+                resolved_status = "completed_with_unresolved"
+            resolved_verification_succeeded = resolved_all_claims
 
         conflicts: List[str] = []
         for c in claims:
@@ -247,6 +332,12 @@ class ReportSynthesizer:
         limitations: List[str] = [
             "Confidence scores reflect structured evidence heuristics (agreement, domain diversity, domain authority heuristic, recency, retrieval signal), not factual truth probabilities."
         ]
+        if not claims:
+            limitations.append("No verified claims were available for synthesis.")
+        if unanswered_sq_ids:
+            limitations.append(
+                f"Sub-question(s) without verified claims remain unanswered: {unanswered_sq_ids}."
+            )
         fallback_claims = [
             c.claim_id
             for c in claims
@@ -259,7 +350,7 @@ class ReportSynthesizer:
         err_claims = [c.claim_id for c in claims if c.evaluation_errors]
         if err_claims:
             limitations.append(
-                f"Verification evaluation errors occurred for claim(s): {err_claims}."
+                f"Verification evaluation errors occurred for claim(s): {err_claims} ({total_eval_errors} total evaluation error(s))."
             )
         exhausted_claims = [
             f"{c.claim_id} ({c.exhaustion_reason.value})"
@@ -272,10 +363,21 @@ class ReportSynthesizer:
             )
 
         return {
+            "subq_order": subq_order,
             "subq_meta": subq_meta,
+            "valid_claim_ids": self._dedup_preserve(c.claim_id for c in claims),
             "all_valid_sup": self._dedup_preserve(all_valid_sup),
             "all_valid_con": self._dedup_preserve(all_valid_con),
             "all_valid_citations": self._dedup_preserve(all_valid_sup + all_valid_con),
+            "status_counts": status_counts,
+            "unanswered_sq_ids": unanswered_sq_ids,
+            "claims_with_eval_errors": resolved_claims_with_errors,
+            "total_eval_errors": resolved_total_errors,
+            "retry_exhausted_count": retry_exhausted_count,
+            "unanswered_sub_questions_count": resolved_unanswered_count,
+            "all_claims_resolved": resolved_all_claims,
+            "resolution_status": resolved_status,
+            "verification_succeeded": resolved_verification_succeeded,
             "conflicts": conflicts,
             "limitations": limitations,
         }
@@ -283,13 +385,28 @@ class ReportSynthesizer:
     def _build_qwen_user_prompt(
         self,
         original_query: str,
-        sub_questions: List[Dict[str, Any]],
         claims: List[OrchestratedClaimResult],
         source_map: Dict[str, Dict[str, Any]],
         context: Dict[str, Any],
         overall_conf: float,
         overall_label: str,
     ) -> str:
+        allowed_subq_ids = list(context["subq_order"])
+        allowed_claim_ids = list(context["valid_claim_ids"])
+        allowed_source_ids = list(context["all_valid_citations"])
+
+        payload_sub_questions = [
+            {
+                "sub_question_id": sq_id,
+                "question_text": context["subq_meta"][sq_id]["question_text"],
+                "overall_status": context["subq_meta"][sq_id]["overall_status"],
+                "claim_ids": context["subq_meta"][sq_id]["claim_ids"],
+                "supporting_source_ids": context["subq_meta"][sq_id]["supporting_ids"],
+                "contradicting_source_ids": context["subq_meta"][sq_id]["contradicting_ids"],
+            }
+            for sq_id in allowed_subq_ids
+        ]
+
         payload_claims = [
             {
                 "claim_id": c.claim_id,
@@ -303,10 +420,10 @@ class ReportSynthesizer:
                 "contradicting_source_ids": [s for s in c.contradicting_sources if s in source_map],
                 "unrelated_source_ids": [s for s in c.unrelated_sources if s in source_map],
                 "exhaustion_reason": c.exhaustion_reason.value if c.exhaustion_reason else None,
+                "evaluation_error_count": len(c.evaluation_errors),
             }
             for c in claims
         ]
-        used_ids = set(context["all_valid_citations"])
         payload_sources = [
             {
                 "source_id": sid,
@@ -314,40 +431,81 @@ class ReportSynthesizer:
                 "domain": source_map[sid].get("domain", ""),
                 "url": source_map[sid].get("url", ""),
             }
-            for sid in context["all_valid_citations"]
-            if sid in source_map and sid in used_ids
+            for sid in allowed_source_ids
+            if sid in source_map
         ]
+
+        example_sq_id = allowed_subq_ids[0] if allowed_subq_ids else "SUB-001"
+        example_src_id = allowed_source_ids[0] if allowed_source_ids else "SRC-001"
+        outcome_summary = {
+            "resolution_status": context["resolution_status"],
+            "verification_succeeded": context["verification_succeeded"],
+            "status_counts": context["status_counts"],
+            "unanswered_sub_question_ids": context["unanswered_sq_ids"],
+            "claims_with_evaluation_errors": context["claims_with_eval_errors"],
+            "total_evaluation_errors": context["total_eval_errors"],
+            "retry_exhausted": context["retry_exhausted_count"],
+        }
 
         return (
             f"ORIGINAL QUERY: {original_query}\n"
-            f"OVERALL CONFIDENCE: {overall_conf} ({overall_label})\n\n"
-            f"SUB-QUESTIONS:\n{json.dumps(sub_questions, indent=2)}\n\n"
+            f"OVERALL CONFIDENCE: {overall_conf} ({overall_label})\n"
+            f"OVERALL VERIFICATION OUTCOME: {json.dumps(outcome_summary)}\n\n"
+            f"ALLOWED sub_question_id VALUES (include EVERY ID below once; never invent extras): "
+            f"{json.dumps(allowed_subq_ids)}\n"
+            f"ALLOWED claim_id VALUES (never invent claim IDs): {json.dumps(allowed_claim_ids)}\n"
+            f"ALLOWED citable source_id VALUES (supporting/contradicting only; never cite unrelated sources or invent IDs): "
+            f"{json.dumps(allowed_source_ids)}\n\n"
+            f"SUB-QUESTIONS:\n{json.dumps(payload_sub_questions, indent=2)}\n\n"
             f"VERIFIED CLAIMS:\n{json.dumps(payload_claims, indent=2)}\n\n"
-            f"VALID CITABLE SOURCES (supporting or contradicting only; do NOT cite unrelated_source_ids):\n"
-            f"{json.dumps(payload_sources, indent=2)}\n\n"
-            "Return ONLY valid JSON with this exact structure:\n"
+            f"VALID CITABLE SOURCES:\n{json.dumps(payload_sources, indent=2)}\n\n"
+            "Return ONLY valid JSON with this exact structure (using ONLY IDs from the ALLOWED lists above):\n"
             "{\n"
-            '  "executive_summary": "Grounded summary stating supported, partially supported, contradicted, and unsupported claims with confidence scores.",\n'
+            '  "executive_summary": "Grounded summary stating supported, partially supported, contradicted, unsupported, and failed claims, unanswered sub-questions, confidence score, and limitations.",\n'
             '  "sub_question_reports": [\n'
             "    {\n"
-            '      "sub_question_id": "SUB-001",\n'
-            '      "summary": "Grounded summary distinguishing supporting vs contradicting sources.",\n'
-            '      "supporting_source_ids": ["SRC-001"],\n'
+            f'      "sub_question_id": "{example_sq_id}",\n'
+            '      "summary": "Grounded summary using ONLY claims and sources assigned to this sub-question (for no_claims, note that no verified claims exist).",\n'
+            f'      "supporting_source_ids": [{json.dumps(example_src_id) if allowed_source_ids else ""}],\n'
             '      "contradicting_source_ids": [],\n'
-            '      "cited_source_ids": ["SRC-001"]\n'
+            f'      "cited_source_ids": [{json.dumps(example_src_id) if allowed_source_ids else ""}]\n'
             "    }\n"
             "  ],\n"
-            '  "unresolved_conflicts": ["Descriptions of contradicted/conflicted claims"],\n'
-            '  "cited_source_ids": ["SRC-001"],\n'
-            '  "limitations": ["Explicit limitations and fallback metadata notes"]\n'
+            '  "unresolved_conflicts": ["Descriptions of contradicted/conflicted claims referencing valid claim/source IDs"],\n'
+            f'  "cited_source_ids": {json.dumps(allowed_source_ids)},\n'
+            '  "limitations": ["Explicit limitations, evaluation errors, unanswered sub-questions, and fallback metadata notes"]\n'
             "}"
         )
+
+    def _validate_text_id_references(
+        self,
+        text: str,
+        *,
+        location: str,
+        valid_source_ids: Set[str],
+        valid_claim_ids: Set[str],
+        valid_subq_ids: Set[str],
+    ) -> None:
+        bad_src = set(self._SOURCE_ID_PATTERN.findall(text)) - valid_source_ids
+        if bad_src:
+            raise CitationGroundingError(
+                f"{location} referenced invalid/unrelated source ID(s): {sorted(bad_src)}."
+            )
+        bad_clm = set(self._CLAIM_ID_PATTERN.findall(text)) - valid_claim_ids
+        if bad_clm:
+            raise CitationGroundingError(
+                f"{location} referenced invalid/wrong-scope claim ID(s): {sorted(bad_clm)}."
+            )
+        bad_sub = set(self._SUBQ_ID_PATTERN.findall(text)) - valid_subq_ids
+        if bad_sub:
+            raise CitationGroundingError(
+                f"{location} referenced unknown sub-question ID(s): {sorted(bad_sub)}."
+            )
 
     def _validate_and_build_qwen_report(
         self,
         raw_json: Any,
         original_query: str,
-        sub_questions: List[Dict[str, Any]],
         claims: List[OrchestratedClaimResult],
         source_map: Dict[str, Dict[str, Any]],
         context: Dict[str, Any],
@@ -362,12 +520,17 @@ class ReportSynthesizer:
             raise CitationGroundingError("Model synthesis missing non-empty 'executive_summary'.")
 
         valid_all_set = set(context["all_valid_citations"])
-        inline_exec_ids = set(self._SOURCE_ID_PATTERN.findall(exec_summary))
-        bad_exec_ids = inline_exec_ids - valid_all_set
-        if bad_exec_ids:
-            raise CitationGroundingError(
-                f"Executive summary referenced invalid/unrelated source ID(s): {sorted(bad_exec_ids)}."
-            )
+        valid_claim_set = set(context["valid_claim_ids"])
+        valid_subq_set = set(context["subq_order"])
+        valid_map_sources = set(source_map.keys())
+
+        self._validate_text_id_references(
+            exec_summary,
+            location="Executive summary",
+            valid_source_ids=valid_all_set,
+            valid_claim_ids=valid_claim_set,
+            valid_subq_ids=valid_subq_set,
+        )
 
         raw_top_citations = raw_json.get("cited_source_ids", [])
         if not isinstance(raw_top_citations, list) or not all(
@@ -407,8 +570,7 @@ class ReportSynthesizer:
             )
 
         built_sub_reports: List[SubQuestionReport] = []
-        for sq in sub_questions:
-            sq_id = str(sq.get("sub_question_id", ""))
+        for sq_id in context["subq_order"]:
             meta = subq_meta[sq_id]
             q_item = qwen_sq_by_id[sq_id]
 
@@ -418,26 +580,39 @@ class ReportSynthesizer:
                     f"Sub-question '{sq_id}' missing non-empty 'summary'."
                 )
 
-            # Reject if model attempted to override overall_status inconsistently
             if "overall_status" in q_item and q_item["overall_status"] != meta["overall_status"]:
                 raise CitationGroundingError(
                     f"Model changed status for '{sq_id}' from '{meta['overall_status']}' "
                     f"to '{q_item['overall_status']}'."
                 )
 
+            expected_sq_claims = set(meta["claim_ids"])
+            if "claim_ids" in q_item:
+                raw_claim_ids = q_item["claim_ids"]
+                if not isinstance(raw_claim_ids, list) or not all(
+                    isinstance(x, str) for x in raw_claim_ids
+                ):
+                    raise CitationGroundingError(f"Invalid 'claim_ids' in '{sq_id}'.")
+                if set(raw_claim_ids) != expected_sq_claims or len(raw_claim_ids) != len(
+                    meta["claim_ids"]
+                ):
+                    raise CitationGroundingError(
+                        f"Sub-question '{sq_id}' altered claim_ids from {meta['claim_ids']} to {raw_claim_ids}."
+                    )
+
             valid_sq_sup = set(meta["supporting_ids"])
             valid_sq_con = set(meta["contradicting_ids"])
             valid_sq_all = set(meta["valid_cited_ids"])
 
-            # Check inline SRC-* references inside summary prose
-            inline_sq_ids = set(self._SOURCE_ID_PATTERN.findall(summary))
-            bad_inline_sq = inline_sq_ids - valid_sq_all
-            if bad_inline_sq:
-                raise CitationGroundingError(
-                    f"Sub-question '{sq_id}' summary cited invalid/wrong-claim source(s): {sorted(bad_inline_sq)}."
-                )
+            # Validate inline SRC-*, CLM-*, and SUB-* IDs inside summary prose
+            self._validate_text_id_references(
+                summary,
+                location=f"Sub-question '{sq_id}' summary",
+                valid_source_ids=valid_sq_all,
+                valid_claim_ids=expected_sq_claims,
+                valid_subq_ids=valid_subq_set,
+            )
 
-            # Validate optional supporting/contradicting separation if returned by model
             if "supporting_source_ids" in q_item:
                 sup_ids = q_item["supporting_source_ids"]
                 if not isinstance(sup_ids, list) or not all(isinstance(x, str) for x in sup_ids):
@@ -467,7 +642,6 @@ class ReportSynthesizer:
                         f"Sub-question '{sq_id}' cited invalid, unrelated, or wrong-claim source '{sid}'."
                     )
 
-            # If contradicting sources exist for this sub-question, ensure they are not silently omitted
             if valid_sq_con and "cited_source_ids" in q_item and not (set(cited) & valid_sq_con):
                 raise CitationGroundingError(
                     f"Sub-question '{sq_id}' omitted contradicting source citation(s) {sorted(valid_sq_con)}."
@@ -497,11 +671,27 @@ class ReportSynthesizer:
             raise CitationGroundingError(
                 "Model omitted unresolved conflicts present in verified claims."
             )
+        for conflict_text in qwen_conflicts:
+            self._validate_text_id_references(
+                conflict_text,
+                location="Unresolved conflict entry",
+                valid_source_ids=valid_all_set,
+                valid_claim_ids=valid_claim_set,
+                valid_subq_ids=valid_subq_set,
+            )
         merged_conflicts = context["conflicts"] if context["conflicts"] else qwen_conflicts
 
         qwen_limits = raw_json.get("limitations", [])
         if not isinstance(qwen_limits, list) or not all(isinstance(x, str) for x in qwen_limits):
             raise CitationGroundingError("'limitations' must be a list of strings.")
+        for lim_text in qwen_limits:
+            self._validate_text_id_references(
+                lim_text,
+                location="Limitation entry",
+                valid_source_ids=valid_map_sources,
+                valid_claim_ids=valid_claim_set,
+                valid_subq_ids=valid_subq_set,
+            )
         merged_limits = self._dedup_preserve(context["limitations"] + qwen_limits)
 
         final_top_citations = (
@@ -510,24 +700,24 @@ class ReportSynthesizer:
             else list(context["all_valid_citations"])
         )
 
-        return SynthesizedReport.model_validate(
-            {
-                "original_query": original_query,
-                "executive_summary": exec_summary.strip(),
-                "overall_confidence": overall_conf,
-                "overall_confidence_label": overall_label,
-                "sub_question_reports": [r.model_dump() for r in built_sub_reports],
-                "unresolved_conflicts": merged_conflicts,
-                "cited_source_ids": final_top_citations,
-                "synthesis_mode": "qwen",
-                "limitations": merged_limits,
-            }
+        return self._finalize_report(
+            original_query=original_query,
+            executive_summary=exec_summary.strip(),
+            sub_reports=built_sub_reports,
+            unresolved_conflicts=merged_conflicts,
+            cited_source_ids=final_top_citations,
+            limitations=merged_limits,
+            claims=claims,
+            source_map=source_map,
+            context=context,
+            overall_conf=overall_conf,
+            overall_label=overall_label,
+            synthesis_mode="qwen",
         )
 
     def _synthesize_deterministic(
         self,
         original_query: str,
-        sub_questions: List[Dict[str, Any]],
         claims: List[OrchestratedClaimResult],
         source_map: Dict[str, Dict[str, Any]],
         context: Dict[str, Any],
@@ -539,25 +729,30 @@ class ReportSynthesizer:
         subq_meta = context["subq_meta"]
         sub_reports: List[SubQuestionReport] = []
 
-        for sq in sub_questions:
-            sq_id = str(sq.get("sub_question_id", ""))
+        for sq_id in context["subq_order"]:
             meta = subq_meta[sq_id]
             sq_claims: List[OrchestratedClaimResult] = meta["claims"]
 
             if not sq_claims:
                 summary = (
-                    f"No extracted claims were available for sub-question {sq_id} "
-                    f"('{meta['question_text']}')."
+                    f"No verified claims were extracted for sub-question {sq_id} "
+                    f"('{meta['question_text']}'); this sub-question remains unanswered based on available evidence."
                 )
             else:
                 parts: List[str] = []
                 for c in sq_claims:
                     sup = [s for s in c.supporting_sources if s in source_map]
                     con = [s for s in c.contradicting_sources if s in source_map]
+                    extra_bits: List[str] = []
+                    if c.evaluation_errors:
+                        extra_bits.append(f"evaluation_errors={len(c.evaluation_errors)}")
+                    if c.exhaustion_reason is not None:
+                        extra_bits.append(f"exhausted={c.exhaustion_reason.value}")
+                    extra = f"; {'; '.join(extra_bits)}" if extra_bits else ""
                     parts.append(
                         f"{c.claim_id} [{c.effective_status}, confidence={c.confidence.score:.2f} "
                         f"({c.confidence.label})]: '{c.claim_text}' "
-                        f"(supporting={sup}, contradicting={con})."
+                        f"(supporting={sup}, contradicting={con}{extra})."
                     )
                 summary = " ".join(parts)
 
@@ -573,18 +768,12 @@ class ReportSynthesizer:
                 )
             )
 
-        status_counts: Dict[str, int] = {
-            "supported": 0,
-            "partially_supported": 0,
-            "contradicted": 0,
-            "unsupported": 0,
-            "failed": 0,
-        }
-        for c in claims:
-            status_counts[c.effective_status] = status_counts.get(c.effective_status, 0) + 1
+        status_counts = context["status_counts"]
+        unanswered_sq_ids = context["unanswered_sq_ids"]
+        claims_with_errors = context["claims_with_eval_errors"]
 
-        exec_summary = (
-            f"Verification report for '{original_query}' ({synthesis_mode} synthesis): "
+        exec_parts = [
+            f"Verification report for '{original_query}' ({synthesis_mode} synthesis; outcome={context['resolution_status']}): "
             f"{len(claims)} claim(s) evaluated — "
             f"supported={status_counts['supported']}, "
             f"partially_supported={status_counts['partially_supported']}, "
@@ -592,9 +781,18 @@ class ReportSynthesizer:
             f"unsupported={status_counts['unsupported']}, "
             f"failed={status_counts['failed']}. "
             f"Overall heuristic confidence: {overall_conf:.2f} ({overall_label})."
-        )
+        ]
+        if unanswered_sq_ids:
+            exec_parts.append(
+                f"{len(unanswered_sq_ids)} sub-question(s) have no verified claims: {unanswered_sq_ids}."
+            )
+        if claims_with_errors > 0:
+            exec_parts.append(
+                f"{claims_with_errors} claim(s) recorded source evaluation error(s)."
+            )
         if context["conflicts"]:
-            exec_summary += f" {len(context['conflicts'])} unresolved conflict(s) remain."
+            exec_parts.append(f"{len(context['conflicts'])} unresolved conflict(s) remain.")
+        exec_summary = " ".join(exec_parts)
 
         limitations = list(context["limitations"])
         if synthesis_mode == "mock":
@@ -608,19 +806,335 @@ class ReportSynthesizer:
         else:
             limitations.append("Deterministic fallback synthesis was used.")
 
+        return self._finalize_report(
+            original_query=original_query,
+            executive_summary=exec_summary,
+            sub_reports=sub_reports,
+            unresolved_conflicts=list(context["conflicts"]),
+            cited_source_ids=list(context["all_valid_citations"]),
+            limitations=self._dedup_preserve(limitations),
+            claims=claims,
+            source_map=source_map,
+            context=context,
+            overall_conf=overall_conf,
+            overall_label=overall_label,
+            synthesis_mode=synthesis_mode,
+        )
+
+    def _finalize_report(
+        self,
+        *,
+        original_query: str,
+        executive_summary: str,
+        sub_reports: List[SubQuestionReport],
+        unresolved_conflicts: List[str],
+        cited_source_ids: List[str],
+        limitations: List[str],
+        claims: List[OrchestratedClaimResult],
+        source_map: Dict[str, Dict[str, Any]],
+        context: Dict[str, Any],
+        overall_conf: float,
+        overall_label: Literal["HIGH", "MEDIUM", "LOW"],
+        synthesis_mode: Literal["qwen", "deterministic_fallback", "mock"],
+    ) -> SynthesizedReport:
+        status_counts = context["status_counts"]
+        unanswered_sq_ids = list(context["unanswered_sq_ids"])
+        total_sqs = len(context["subq_order"])
+        answered_sqs = total_sqs - len(unanswered_sq_ids)
+
+        if not claims:
+            outcome_text = (
+                f"Verification incomplete for '{original_query}': 0 verified claims were produced across {total_sqs} sub-question(s)."
+            )
+        elif context["verification_succeeded"]:
+            outcome_text = (
+                f"All {len(claims)} claim(s) across {total_sqs} sub-question(s) verified cleanly without unresolved errors or unanswered sub-questions."
+            )
+        else:
+            outcome_text = (
+                f"Completed with unresolved items ({context['resolution_status']}): "
+                f"supported={status_counts['supported']}, partially_supported={status_counts['partially_supported']}, "
+                f"contradicted={status_counts['contradicted']}, unsupported={status_counts['unsupported']}, "
+                f"failed={status_counts['failed']}, unanswered_sub_questions={len(unanswered_sq_ids)}, "
+                f"claims_with_evaluation_errors={context['claims_with_eval_errors']}."
+            )
+
+        overall_verification_outcome: Dict[str, Any] = {
+            "resolution_status": context["resolution_status"],
+            "verification_succeeded": context["verification_succeeded"],
+            "all_claims_resolved": context["all_claims_resolved"],
+            "total_claims": len(claims),
+            "status_counts": dict(status_counts),
+            "total_sub_questions": total_sqs,
+            "answered_sub_questions": answered_sqs,
+            "unanswered_sub_questions": context["unanswered_sub_questions_count"],
+            "unanswered_sub_question_ids": unanswered_sq_ids,
+            "claims_with_evaluation_errors": context["claims_with_eval_errors"],
+            "total_evaluation_errors": context["total_eval_errors"],
+            "retry_exhausted": context["retry_exhausted_count"],
+            "unresolved_contradictions": status_counts["contradicted"],
+            "summary_text": outcome_text,
+        }
+
+        # Key Findings strictly from supported or partially_supported claims
+        key_findings: List[str] = []
+        for c in claims:
+            if c.effective_status in ("supported", "partially_supported"):
+                sup = [s for s in c.supporting_sources if s in source_map]
+                key_findings.append(
+                    f"[{c.claim_id} | {c.sub_question_id} | {c.effective_status} | "
+                    f"confidence={c.confidence.score:.2f} {c.confidence.label}] "
+                    f"{c.claim_text} (supporting={sup})"
+                )
+
+        # Claim-level Evidence
+        claim_evidence: List[ClaimEvidenceEntry] = []
+        claims_by_source: Dict[str, List[str]] = {}
+        for c in claims:
+            sup = [s for s in c.supporting_sources if s in source_map]
+            con = [s for s in c.contradicting_sources if s in source_map]
+            unrel = [s for s in c.unrelated_sources if s in source_map]
+            for sid in self._dedup_preserve(sup + con):
+                claims_by_source.setdefault(sid, []).append(c.claim_id)
+
+            claim_evidence.append(
+                ClaimEvidenceEntry(
+                    claim_id=c.claim_id,
+                    sub_question_id=c.sub_question_id,
+                    claim_text=c.claim_text,
+                    origin_source_id=c.origin_source_id,
+                    alternate_origin_source_ids=list(c.alternate_origin_source_ids),
+                    effective_status=c.effective_status,
+                    final_state=c.final_state.value,
+                    confidence_score=c.confidence.score,
+                    confidence_label=c.confidence.label,
+                    confidence_basis=c.confidence.breakdown.confidence_basis,
+                    supporting_source_ids=sup,
+                    contradicting_source_ids=con,
+                    unrelated_source_ids=unrel,
+                    verified_evidence=list(c.verified_evidence),
+                    dispatched_retries=c.dispatched_retries,
+                    exhaustion_reason=c.exhaustion_reason.value if c.exhaustion_reason else None,
+                    evaluation_error_count=len(c.evaluation_errors),
+                )
+            )
+
+        # Source Citations (only valid cited supporting/contradicting sources)
+        source_citations: List[SourceCitationEntry] = []
+        for sid in cited_source_ids:
+            meta = source_map.get(sid, {})
+            source_citations.append(
+                SourceCitationEntry(
+                    source_id=sid,
+                    title=str(meta.get("title", "")),
+                    domain=str(meta.get("domain", "")),
+                    url=str(meta.get("url", "")),
+                    published_date=meta.get("published_date"),
+                    is_independent=meta.get("is_independent"),
+                    cited_by_claims=self._dedup_preserve(claims_by_source.get(sid, [])),
+                )
+            )
+
+        # Confidence Assessment
+        basis_counts: Dict[str, int] = {
+            "measured": 0,
+            "partial_fallback": 0,
+            "mostly_fallback": 0,
+        }
+        for c in claims:
+            basis = c.confidence.breakdown.confidence_basis
+            basis_counts[basis] = basis_counts.get(basis, 0) + 1
+
+        confidence_assessment: Dict[str, Any] = {
+            "overall_score": overall_conf,
+            "overall_label": overall_label,
+            "per_sub_question": {
+                r.sub_question_id: {
+                    "average_confidence": r.average_confidence,
+                    "overall_status": r.overall_status,
+                }
+                for r in sub_reports
+            },
+            "basis_counts": basis_counts,
+            "assessment_text": (
+                f"Overall heuristic confidence is {overall_conf:.2f} ({overall_label}) across {len(claims)} claim(s). "
+                f"Confidence basis breakdown: measured={basis_counts['measured']}, "
+                f"partial_fallback={basis_counts['partial_fallback']}, mostly_fallback={basis_counts['mostly_fallback']}."
+            ),
+        }
+
+        # Unresolved Claims
+        unresolved_claims: List[UnresolvedClaimEntry] = []
+        for c in claims:
+            reasons: List[str] = []
+            if c.effective_status == "contradicted":
+                reasons.append("contradicting_evidence")
+            elif c.effective_status == "unsupported":
+                reasons.append("insufficient_supporting_evidence")
+            elif c.effective_status == "failed":
+                reasons.append("verification_failed")
+            if c.exhaustion_reason is not None:
+                reasons.append(f"retry_exhausted:{c.exhaustion_reason.value}")
+            if c.evaluation_errors:
+                reasons.append(f"evaluation_errors:{len(c.evaluation_errors)}")
+
+            if reasons:
+                unresolved_claims.append(
+                    UnresolvedClaimEntry(
+                        claim_id=c.claim_id,
+                        sub_question_id=c.sub_question_id,
+                        claim_text=c.claim_text,
+                        effective_status=c.effective_status,
+                        final_state=c.final_state.value,
+                        confidence_score=c.confidence.score,
+                        confidence_label=c.confidence.label,
+                        reasons=reasons,
+                        supporting_source_ids=[
+                            s for s in c.supporting_sources if s in source_map
+                        ],
+                        contradicting_source_ids=[
+                            s for s in c.contradicting_sources if s in source_map
+                        ],
+                        evaluation_error_count=len(c.evaluation_errors),
+                    )
+                )
+
+        formatted_report = self._render_markdown_report(
+            original_query=original_query,
+            executive_summary=executive_summary,
+            overall_verification_outcome=overall_verification_outcome,
+            sub_reports=sub_reports,
+            key_findings=key_findings,
+            claim_evidence=claim_evidence,
+            source_citations=source_citations,
+            confidence_assessment=confidence_assessment,
+            unresolved_claims=unresolved_claims,
+            unresolved_conflicts=unresolved_conflicts,
+            limitations=limitations,
+        )
+
         return SynthesizedReport.model_validate(
             {
                 "original_query": original_query,
-                "executive_summary": exec_summary,
+                "executive_summary": executive_summary,
                 "overall_confidence": overall_conf,
                 "overall_confidence_label": overall_label,
                 "sub_question_reports": [r.model_dump() for r in sub_reports],
-                "unresolved_conflicts": list(context["conflicts"]),
-                "cited_source_ids": list(context["all_valid_citations"]),
+                "unresolved_conflicts": unresolved_conflicts,
+                "cited_source_ids": cited_source_ids,
                 "synthesis_mode": synthesis_mode,
-                "limitations": self._dedup_preserve(limitations),
+                "limitations": limitations,
+                "overall_verification_outcome": overall_verification_outcome,
+                "key_findings": key_findings,
+                "claim_evidence": [e.model_dump() for e in claim_evidence],
+                "source_citations": [s.model_dump() for s in source_citations],
+                "confidence_assessment": confidence_assessment,
+                "unresolved_claims": [u.model_dump() for u in unresolved_claims],
+                "formatted_report": formatted_report,
             }
         )
+
+    @staticmethod
+    def _render_markdown_report(
+        *,
+        original_query: str,
+        executive_summary: str,
+        overall_verification_outcome: Dict[str, Any],
+        sub_reports: List[SubQuestionReport],
+        key_findings: List[str],
+        claim_evidence: List[ClaimEvidenceEntry],
+        source_citations: List[SourceCitationEntry],
+        confidence_assessment: Dict[str, Any],
+        unresolved_claims: List[UnresolvedClaimEntry],
+        unresolved_conflicts: List[str],
+        limitations: List[str],
+    ) -> str:
+        lines: List[str] = [
+            f"# FactForge Verification Report",
+            f"**Query:** {original_query}",
+            "",
+            "## Executive Summary",
+            executive_summary,
+            "",
+            "## Overall Verification Outcome",
+            f"- **Resolution Status:** {overall_verification_outcome['resolution_status']}",
+            f"- **Verification Succeeded:** {overall_verification_outcome['verification_succeeded']}",
+            f"- **Outcome Summary:** {overall_verification_outcome['summary_text']}",
+            f"- **Unanswered Sub-questions:** {overall_verification_outcome['unanswered_sub_question_ids'] or 'None'}",
+            "",
+            "## Sub-question-wise Analysis",
+        ]
+
+        if not sub_reports:
+            lines.append("- No sub-questions were supplied.")
+        else:
+            for r in sub_reports:
+                lines.append(
+                    f"- **{r.sub_question_id}** ({r.overall_status}, avg_confidence={r.average_confidence:.2f}, "
+                    f"claims={r.claim_ids}, sources={r.cited_source_ids}): {r.question_text} — {r.summary}"
+                )
+
+        lines.extend(["", "## Key Findings"])
+        if key_findings:
+            lines.extend(f"- {finding}" for finding in key_findings)
+        else:
+            lines.append("- No supported or partially supported key findings were established.")
+
+        lines.extend(["", "## Claim-level Evidence"])
+        if claim_evidence:
+            for e in claim_evidence:
+                lines.append(
+                    f"- **{e.claim_id}** [{e.sub_question_id} | {e.effective_status} | "
+                    f"{e.confidence_score:.2f} {e.confidence_label}]: {e.claim_text} "
+                    f"(support={e.supporting_source_ids}, contradict={e.contradicting_source_ids}, "
+                    f"unrelated={e.unrelated_source_ids}, errors={e.evaluation_error_count})"
+                )
+                for ev in e.verified_evidence:
+                    if ev.relation in ("support", "contradict") and ev.evidence_quote:
+                        lines.append(
+                            f'  - Verified {ev.relation} (`{ev.source_id}`, attempt={ev.attempt_number}): "{ev.evidence_quote}"'
+                        )
+        else:
+            lines.append("- No claims were evaluated.")
+
+        lines.extend(["", "## Source Citations"])
+        if source_citations:
+            for s in source_citations:
+                title = s.title or s.domain or s.source_id
+                lines.append(
+                    f"- **{s.source_id}**: {title} ({s.domain}) — {s.url} [cited_by={s.cited_by_claims}]"
+                )
+        else:
+            lines.append("- No supporting or contradicting source citations were established.")
+
+        lines.extend(["", "## Confidence Assessment", f"- {confidence_assessment['assessment_text']}"])
+        if confidence_assessment.get("per_sub_question"):
+            for sq_id, sq_conf in confidence_assessment["per_sub_question"].items():
+                lines.append(
+                    f"- {sq_id}: average={sq_conf['average_confidence']:.2f} ({sq_conf['overall_status']})"
+                )
+
+        lines.extend(["", "## Unresolved Claims"])
+        if unresolved_claims:
+            for u in unresolved_claims:
+                lines.append(
+                    f"- **{u.claim_id}** [{u.sub_question_id} | {u.effective_status} | {u.confidence_label}]: "
+                    f"{u.claim_text} (reasons={u.reasons}, supporting={u.supporting_source_ids}, "
+                    f"contradicting={u.contradicting_source_ids}, errors={u.evaluation_error_count})"
+                )
+        else:
+            lines.append("- No unresolved claims remain.")
+        if unresolved_conflicts:
+            lines.append("- **Conflicted Claim Details:**")
+            lines.extend(f"  - {conflict}" for conflict in unresolved_conflicts)
+
+        lines.extend(["", "## Limitations"])
+        if limitations:
+            lines.extend(f"- {lim}" for lim in limitations)
+        else:
+            lines.append("- None recorded.")
+
+        return "\n".join(lines)
 
     def synthesize(
         self,
@@ -630,17 +1144,22 @@ class ReportSynthesizer:
         sources: Optional[Iterable[Dict[str, Any]] | Dict[str, Dict[str, Any]]] = None,
         source_metadata: Optional[Dict[str, Dict[str, Any]]] = None,
         use_mock: Optional[bool] = None,
+        resolution_summary: Optional[Dict[str, Any]] = None,
     ) -> SynthesizedReport:
         coerced_claims = self._coerce_claims(claims)
         source_map = self._build_source_map(sources, source_metadata)
-        context = self._collect_claim_context(sub_questions, coerced_claims, source_map)
+        context = self._collect_claim_context(
+            sub_questions,
+            coerced_claims,
+            source_map,
+            resolution_summary=resolution_summary,
+        )
         overall_conf, overall_label = self._overall_confidence_and_label(coerced_claims)
 
         mock_mode = self.use_mock if use_mock is None else use_mock
         if mock_mode or self.qwen is None:
             return self._synthesize_deterministic(
                 original_query=original_query,
-                sub_questions=sub_questions,
                 claims=coerced_claims,
                 source_map=source_map,
                 context=context,
@@ -651,7 +1170,6 @@ class ReportSynthesizer:
 
         user_prompt = self._build_qwen_user_prompt(
             original_query=original_query,
-            sub_questions=sub_questions,
             claims=coerced_claims,
             source_map=source_map,
             context=context,
@@ -674,7 +1192,6 @@ class ReportSynthesizer:
             return self._validate_and_build_qwen_report(
                 raw_json=raw_json,
                 original_query=original_query,
-                sub_questions=sub_questions,
                 claims=coerced_claims,
                 source_map=source_map,
                 context=context,
@@ -691,7 +1208,6 @@ class ReportSynthesizer:
         ) as exc:
             return self._synthesize_deterministic(
                 original_query=original_query,
-                sub_questions=sub_questions,
                 claims=coerced_claims,
                 source_map=source_map,
                 context=context,
@@ -703,7 +1219,6 @@ class ReportSynthesizer:
         except Exception as exc:
             return self._synthesize_deterministic(
                 original_query=original_query,
-                sub_questions=sub_questions,
                 claims=coerced_claims,
                 source_map=source_map,
                 context=context,

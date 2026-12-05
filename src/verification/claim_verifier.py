@@ -1,6 +1,7 @@
 from __future__ import annotations
+import hashlib
 import re
-from typing import List, Dict, Any, Optional, Literal
+from typing import List, Dict, Any, Optional, Literal, Set, Tuple
 from .independence import SourceIndependenceFilter
 
 class ClaimVerifier:
@@ -65,6 +66,14 @@ class ClaimVerifier:
         """
         self.qwen = qwen_model
         self.independence_filter = SourceIndependenceFilter(similarity_model_name)
+        self._verification_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
+
+    def _model_cache_id(self) -> str:
+        """Return an identifier distinguishing model class, configured name, and instance."""
+        model_name = getattr(self.qwen, "model_name", type(self.qwen).__name__)
+        return f"{type(self.qwen).__name__}:{model_name}:{id(self.qwen)}"
 
     @staticmethod
     def normalize_text(text) -> str:
@@ -87,6 +96,15 @@ class ClaimVerifier:
                 "evidence_quote": "",
                 "status": "completed"
             }
+
+        norm_claim = self.normalize_text(claim_text)
+        norm_ev_hash = hashlib.sha256(self.normalize_text(evidence_text).encode("utf-8")).hexdigest()
+        cache_key = (self._model_cache_id(), norm_claim, norm_ev_hash)
+        if cache_key in self._verification_cache:
+            self.cache_hits += 1
+            return dict(self._verification_cache[cache_key])
+
+        self.cache_misses += 1
 
         user_prompt = f"""
         CLAIM:
@@ -131,35 +149,77 @@ class ClaimVerifier:
             if normalized_quote not in normalized_evidence:
                 raise ValueError("Qwen returned a quotation not found in source evidence.")
 
-        return {
+        verified_output = {
             "verdict": verdict,
             "reasoning": reasoning,
             "evidence_quote": evidence_quote,
             "status": "completed"
+        }
+        self._verification_cache[cache_key] = dict(verified_output)
+        return verified_output
+
+    def evaluate_entailment(self, claim: Dict[str, Any], source: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Additive verification helper returning relation plus verified evidence_quote and reasoning
+        while preserving check_entailment() backward compatibility.
+        """
+        claim_text = claim.get("claim_text", claim.get("text", ""))
+        evidence_text = source.get("raw_text", source.get("passage", ""))
+
+        res = self.verify(claim_text, evidence_text)
+        verdict = res.get("verdict")
+
+        if verdict == "SUPPORTED":
+            relation: Literal["support", "contradict", "unrelated"] = "support"
+        elif verdict == "CONTRADICTED":
+            relation = "contradict"
+        else:
+            relation = "unrelated"
+
+        return {
+            "relation": relation,
+            "verdict": str(verdict or ""),
+            "evidence_quote": str(res.get("evidence_quote", "")),
+            "reasoning": str(res.get("reasoning", "")),
         }
 
     def check_entailment(self, claim: Dict[str, Any], source: Dict[str, Any]) -> Literal["support", "contradict", "unrelated"]:
         """
         Evaluates a single claim against a source record, returning support, contradict, or unrelated.
         """
-        claim_text = claim.get("claim_text", claim.get("text", ""))
-        evidence_text = source.get("raw_text", source.get("passage", ""))
-        
-        res = self.verify(claim_text, evidence_text)
-        verdict = res.get("verdict")
-        
-        if verdict == "SUPPORTED":
-            return "support"
-        elif verdict == "CONTRADICTED":
-            return "contradict"
-        else:
-            return "unrelated"
+        return self.evaluate_entailment(claim, source)["relation"]
 
     def filter_independent_sources(self, sources: List[Dict[str, Any]], threshold: float = 0.90) -> List[Dict[str, Any]]:
         """
         Filters sources to remove syndicated/duplicate content using cosine similarity.
         """
         return self.independence_filter.filter_independent_sources(sources, threshold=threshold)
+
+    def filter_relevant_sources(
+        self,
+        claim: Dict[str, Any],
+        sources: List[Dict[str, Any]],
+        *,
+        max_sources: Optional[int] = 4,
+        min_similarity: float = 0.18,
+    ) -> List[Dict[str, Any]]:
+        """Select semantically relevant sources for verifying a single claim."""
+        claim_text = str(claim.get("claim_text", claim.get("text", "")))
+        origin_sid = claim.get("source_id")
+        alt_sids = claim.get("alternate_source_ids", [])
+        pinned_ids: Set[str] = {str(s) for s in alt_sids if s} if isinstance(alt_sids, list) else set()
+        if origin_sid:
+            pinned_ids.add(str(origin_sid))
+        sub_q_id = claim.get("sub_question_id")
+        return self.independence_filter.filter_relevant_sources_for_claim(
+            claim_text=claim_text,
+            sources_with_passages=sources,
+            max_sources=max_sources,
+            min_similarity=min_similarity,
+            origin_source_id=str(origin_sid) if origin_sid else None,
+            pinned_source_ids=pinned_ids,
+            sub_question_id=str(sub_q_id) if sub_q_id else None,
+        )
 
     def cross_check_sources(self, claim: Dict[str, Any], sources: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
         """

@@ -15,13 +15,15 @@ Usage:
 
 from __future__ import annotations
 import asyncio
+import inspect
 import logging
-from typing import List, Literal, Optional
+import re
+from typing import Dict, List, Literal, Optional
 from datetime import datetime, timezone
 
 from .schemas import Claim, Source, SubQuestion, ResearchAgentOutput
 from .query_decomposer import QueryDecomposer, decompose_question
-from .search_engine import DuckDuckGoSearcher, search_sources
+from .search_engine import DuckDuckGoSearcher, normalize_url, search_sources
 from .claim_extractor import ClaimExtractor, extract_claims
 from .re_research_handler import ReResearchHandler
 from .llm.base import BaseLLMClient
@@ -40,19 +42,44 @@ class ResearchAgent:
         searcher: Optional[DuckDuckGoSearcher] = None,
         extractor: Optional[ClaimExtractor] = None,
         decomposer: Optional[QueryDecomposer] = None,
-        default_sources_per_sq: int = 2
+        default_sources_per_sq: int = 2,
+        require_live_llm: bool = False,
+        max_claims_per_subquestion: Optional[int] = 5,
+        search_retries: Optional[int] = None,
     ):
-        # Resolve LLM client (Ollama with automatic Mock fallback)
+        # Resolve LLM client (Ollama with explicit error if live LLM is required)
+        self.llm_status_reason: Optional[str] = None
         if llm_client is not None:
             self.llm = llm_client
         else:
             ollama = OllamaClient()
-            if ollama.is_available():
+            ready, reason = ollama.validate_ready()
+            if ready:
                 self.llm = ollama
+                self.llm_status_reason = reason
+            elif require_live_llm:
+                raise RuntimeError(
+                    f"Live ResearchAgent cannot run without Ollama: {reason} "
+                    "Use --mock for offline heuristic execution."
+                )
             else:
+                logger.warning(f"Ollama unavailable ({reason}); using MockLLMClient fallback.")
                 self.llm = MockLLMClient()
+                self.llm_status_reason = reason
 
-        self.searcher = searcher or DuckDuckGoSearcher()
+        if isinstance(self.llm, OllamaClient):
+            self.llm_model_name = self.llm._resolve_model()
+        elif isinstance(self.llm, MockLLMClient) or type(self.llm).__name__ == "MockLLMClient":
+            self.llm_model_name = "mock-llm"
+        else:
+            self.llm_model_name = str(getattr(self.llm, "model", type(self.llm).__name__))
+
+        if searcher is not None:
+            self.searcher = searcher
+        elif search_retries is not None:
+            self.searcher = DuckDuckGoSearcher(search_retries=search_retries)
+        else:
+            self.searcher = DuckDuckGoSearcher()
         self.extractor = extractor or ClaimExtractor(llm_client=self.llm)
         self.decomposer = decomposer or QueryDecomposer(llm_client=self.llm)
         self.re_research_handler = ReResearchHandler(
@@ -61,7 +88,14 @@ class ResearchAgent:
             llm_client=self.llm
         )
         self.default_sources_per_sq = default_sources_per_sq
+        self.max_claims_per_subquestion = max_claims_per_subquestion
         self._last_original_query: str = ""
+
+    @staticmethod
+    def _normalize_claim_key(claim_text: str, sub_question_id: str) -> tuple[str, str]:
+        normalized = re.sub(r"[^\w\s]", "", (claim_text or "").lower())
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        return (sub_question_id, normalized)
 
     def run(self, question: str, sources_per_sub_question: Optional[int] = None) -> ResearchAgentOutput:
         """Executes the full research pipeline across all sub-questions synchronously."""
@@ -71,15 +105,21 @@ class ResearchAgent:
 
         # 1. Query Decomposition
         raw_sub_questions = self.decomposer.decompose(question)
-        logger.info(f"Decomposed query into {len(raw_sub_questions)} sub-questions.")
+        total_sq = len(raw_sub_questions)
+        logger.info(f"Decomposed query into {total_sq} sub-questions.")
 
         sub_question_models: List[SubQuestion] = []
         all_sources: List[Source] = []
         all_claims: List[Claim] = []
 
-        seen_urls: set[str] = set()
+        sources_by_url: dict[str, Source] = {}
+        seen_claim_keys: set[tuple[str, str]] = set()
+        extraction_errors: List[Dict[str, str]] = []
         source_counter = 1
         claim_counter = 1
+
+        decomp_error = getattr(self.decomposer, "last_error", None)
+        decomp_fallback = bool(getattr(self.decomposer, "last_used_fallback", False))
 
         for i, sq_text in enumerate(raw_sub_questions, 1):
             sq_id = f"SUB-{i:03d}"
@@ -93,32 +133,85 @@ class ResearchAgent:
             sub_question_models.append(sub_q_obj)
 
             # 2. Search & Scrape sources for this sub-question
+            logger.info(f"[Research {i}/{total_sq}] Retrieving sources for {sq_id}: '{sq_text}'")
             sources = self.searcher.search_and_scrape(
                 sub_question=sq_text,
                 n=n_sources,
                 start_index=source_counter
             )
 
+            sq_seen_urls: set[str] = set()
+            sq_claim_count = 0
             for src in sources:
-                if src.url in seen_urls:
+                url_key = normalize_url(src.url) or (src.url or "").strip()
+                if not url_key or url_key in sq_seen_urls:
                     continue
-                seen_urls.add(src.url)
-                if not src.sub_question_id:
-                    src.sub_question_id = sq_id
-                all_sources.append(src)
-                source_counter += 1
+                sq_seen_urls.add(url_key)
 
-                # 3. Extract atomic claims from each source
-                claims = self.extractor.extract(
-                    source=src,
-                    sub_question=sq_text,
-                    sub_question_id=sq_id,
-                    claim_start_idx=claim_counter
+                if url_key in sources_by_url:
+                    # Reuse already-scraped Source without duplicating Source records
+                    # or mutating its original sub_question_id / source_id provenance.
+                    target_source = sources_by_url[url_key]
+                else:
+                    src.source_id = f"SRC-{source_counter:03d}"
+                    if not src.sub_question_id:
+                        src.sub_question_id = sq_id
+                    sources_by_url[url_key] = src
+                    all_sources.append(src)
+                    source_counter += 1
+                    target_source = src
+
+                if (
+                    self.max_claims_per_subquestion is not None
+                    and sq_claim_count >= self.max_claims_per_subquestion
+                ):
+                    continue
+
+                remaining = (
+                    self.max_claims_per_subquestion - sq_claim_count
+                    if self.max_claims_per_subquestion is not None
+                    else None
                 )
 
+                # 3. Extract atomic claims from each relevant source for this sub-question
+                extract_kwargs: Dict[str, object] = {
+                    "source": target_source,
+                    "sub_question": sq_text,
+                    "sub_question_id": sq_id,
+                    "claim_start_idx": claim_counter,
+                }
+                if remaining is not None:
+                    try:
+                        if "max_claims" in inspect.signature(self.extractor.extract).parameters:
+                            extract_kwargs["max_claims"] = remaining
+                    except (TypeError, ValueError):
+                        pass
+
+                claims = self.extractor.extract(**extract_kwargs)
+                ext_err = getattr(self.extractor, "last_error", None)
+                if ext_err:
+                    extraction_errors.append(
+                        {
+                            "source_id": target_source.source_id,
+                            "sub_question_id": sq_id,
+                            "error": str(ext_err),
+                        }
+                    )
+
                 for c in claims:
+                    if (
+                        self.max_claims_per_subquestion is not None
+                        and sq_claim_count >= self.max_claims_per_subquestion
+                    ):
+                        break
+                    claim_key = self._normalize_claim_key(c.claim_text, sq_id)
+                    if not claim_key[1] or claim_key in seen_claim_keys:
+                        continue
+                    seen_claim_keys.add(claim_key)
+                    c.claim_id = f"CLM-{claim_counter:03d}"
                     all_claims.append(c)
                     claim_counter += 1
+                    sq_claim_count += 1
                     # Register claim in re-research handler memory
                     self.re_research_handler.register_claim(c, sq_text)
 
@@ -135,6 +228,15 @@ class ResearchAgent:
                 "total_sub_questions": len(sub_question_models),
                 "total_sources": len(all_sources),
                 "total_claims": len(all_claims),
+                "llm_client": type(self.llm).__name__,
+                "llm_model": self.llm_model_name,
+                "is_mock_llm": isinstance(self.llm, MockLLMClient)
+                or type(self.llm).__name__ == "MockLLMClient",
+                "llm_status_reason": getattr(self, "llm_status_reason", None),
+                "decomposition_fallback_used": decomp_fallback,
+                "decomposition_error": decomp_error,
+                "extraction_error_count": len(extraction_errors),
+                "extraction_errors": extraction_errors,
                 "engine": "FactForge ResearchAgent (Local AI + DuckDuckGo)",
                 "generated_at": datetime.now(timezone.utc).isoformat()
             }

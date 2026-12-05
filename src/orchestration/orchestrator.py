@@ -3,7 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+import re
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from src.data.data_validator import ResearchDataValidator
 from src.data.research_loader import ResearchDataLoader
@@ -22,6 +23,7 @@ from .schemas import (
     RetryResult,
     StateTransitionRecord,
     SynthesizedReport,
+    VerifiedEvidenceEntry,
 )
 from .state_machine import ClaimStateMachine, TransitionLogger
 from .synthesizer import ReportSynthesizer
@@ -51,6 +53,9 @@ class FactForgeOrchestrator:
         research_provider: Optional[ResearchProvider] = None,
         similarity_threshold: float = 0.90,
         mode: str = "orchestrated",
+        max_sources_per_claim: Optional[int] = 4,
+        min_source_relevance: float = 0.18,
+        progress_callback: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.loader = data_loader
         self.validator = data_validator
@@ -65,6 +70,19 @@ class FactForgeOrchestrator:
         )
         self.similarity_threshold = similarity_threshold
         self.mode = mode
+        self.max_sources_per_claim = max_sources_per_claim
+        self.min_source_relevance = min_source_relevance
+        self.progress_callback = progress_callback
+
+    def _emit_progress(self, message: str) -> None:
+        if self.progress_callback is not None:
+            self.progress_callback(message)
+
+    @staticmethod
+    def _normalize_claim_key(claim_text: str, sub_question_id: str) -> Tuple[str, str]:
+        cleaned = re.sub(r"[^\w\s]", "", (claim_text or "").lower())
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return (str(sub_question_id or "").strip(), cleaned)
 
     def _record_transition(
         self,
@@ -271,8 +289,31 @@ class FactForgeOrchestrator:
             )
 
         sources: List[Dict[str, Any]] = data["sources"]
-        claims: List[Dict[str, Any]] = data["extracted_claims"]
+        raw_claims: List[Dict[str, Any]] = data["extracted_claims"]
         sub_questions: List[Dict[str, Any]] = data["sub_questions"]
+
+        # Deduplicate claims by (sub_question_id, normalized_claim_text) while preserving all origin source IDs
+        claims: List[Dict[str, Any]] = []
+        claims_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for raw_claim in raw_claims:
+            key = self._normalize_claim_key(
+                str(raw_claim.get("claim_text", "")),
+                str(raw_claim.get("sub_question_id", "")),
+            )
+            if key[1] and key in claims_by_key:
+                primary = claims_by_key[key]
+                alt_sid = str(raw_claim.get("source_id", "")).strip()
+                if alt_sid:
+                    alt_list = primary.setdefault("alternate_source_ids", [])
+                    if alt_sid != str(primary.get("source_id", "")).strip() and alt_sid not in alt_list:
+                        alt_list.append(alt_sid)
+                continue
+            claim_entry = deepcopy(raw_claim)
+            if key[1]:
+                claims_by_key[key] = claim_entry
+            claims.append(claim_entry)
+        deduplicated_claims_count = len(raw_claims) - len(claims)
+
         subq_text_map = {
             str(sq["sub_question_id"]): str(sq.get("question_text", ""))
             for sq in sub_questions
@@ -283,6 +324,11 @@ class FactForgeOrchestrator:
 
         independent_sources = self.verifier.filter_independent_sources(
             sources, threshold=self.similarity_threshold
+        )
+        self._emit_progress(
+            f"Validation & independence filter: {len(independent_sources)}/{len(sources)} "
+            f"independent source(s), {len(claims)} unique claim(s)"
+            + (f" ({deduplicated_claims_count} duplicate(s) skipped)" if deduplicated_claims_count else "")
         )
 
         # Step 2: Register claims with isolated per-claim evidence buckets
@@ -304,6 +350,7 @@ class FactForgeOrchestrator:
                 "supporting_sources": [],
                 "contradicting_sources": [],
                 "unrelated_sources": [],
+                "verified_evidence": [],
                 "evaluation_errors": [],
             }
 
@@ -320,7 +367,8 @@ class FactForgeOrchestrator:
         retry_exhausted_count = 0
         total_dispatched_retries = 0
 
-        for claim in claims:
+        total_claims_count = len(claims)
+        for claim_idx, claim in enumerate(claims, 1):
             cid = str(claim["claim_id"])
             sub_q_id = str(claim["sub_question_id"])
             claim_evidence = per_claim_evidence[cid]
@@ -331,20 +379,51 @@ class FactForgeOrchestrator:
                 "supported", "partially_supported", "contradicted", "unsupported", "failed"
             ] = "unsupported"
 
+            candidate_sources = list(independent_sources)
+            if (
+                callable(getattr(self.verifier, "filter_relevant_sources", None))
+                and self.max_sources_per_claim is not None
+                and (
+                    len(independent_sources) > 3
+                    or len(independent_sources) > self.max_sources_per_claim
+                )
+            ):
+                candidate_sources = self.verifier.filter_relevant_sources(
+                    claim,
+                    independent_sources,
+                    max_sources=self.max_sources_per_claim,
+                    min_similarity=self.min_source_relevance,
+                )
+
             # Step 3: Initial verification
+            self._emit_progress(
+                f"Verifying claim {claim_idx}/{total_claims_count} ({cid}) against "
+                f"{len(candidate_sources)}/{len(independent_sources)} relevant source(s)"
+            )
             self._record_transition(
                 claim_id=cid,
                 to_state=ClaimLifecycleState.VERIFYING,
-                reason=f"Verifying claim against {len(independent_sources)} independent source(s).",
+                reason=f"Verifying claim against {len(candidate_sources)} selected independent source(s).",
             )
 
+            use_detailed_verifier = callable(getattr(self.verifier, "evaluate_entailment", None))
             fatal_failure = False
             claim_snapshot = deepcopy(claim)
             try:
-                for src in independent_sources:
+                for src in candidate_sources:
                     src_copy = deepcopy(src)
+                    verdict = ""
+                    ev_quote = ""
+                    reasoning = ""
                     try:
-                        relation = self.verifier.check_entailment(claim_snapshot, src_copy)
+                        if use_detailed_verifier:
+                            ev_res = self.verifier.evaluate_entailment(claim_snapshot, src_copy)
+                            relation = ev_res["relation"]
+                            verdict = str(ev_res.get("verdict", ""))
+                            ev_quote = str(ev_res.get("evidence_quote", ""))
+                            reasoning = str(ev_res.get("reasoning", ""))
+                        else:
+                            relation = self.verifier.check_entailment(claim_snapshot, src_copy)
                     except ValueError as exc:
                         relation = "unrelated"
                         claim_evidence["evaluation_errors"].append(
@@ -352,6 +431,17 @@ class FactForgeOrchestrator:
                                 "source_id": src_copy.get("source_id"),
                                 "attempt_number": 0,
                                 "error": str(exc),
+                            }
+                        )
+                    else:
+                        claim_evidence["verified_evidence"].append(
+                            {
+                                "source_id": str(src_copy.get("source_id", "")),
+                                "relation": relation,
+                                "verdict": verdict,
+                                "evidence_quote": ev_quote,
+                                "reasoning": reasoning,
+                                "attempt_number": 0,
                             }
                         )
 
@@ -543,6 +633,9 @@ class FactForgeOrchestrator:
                     sub_question_id=sub_q_id,
                     claim_text=str(claim["claim_text"]),
                     origin_source_id=str(claim["source_id"]),
+                    alternate_origin_source_ids=[
+                        str(s) for s in claim.get("alternate_source_ids", []) if s
+                    ],
                     final_state=final_state,
                     effective_status=effective_status,
                     verifier_raw_status=verifier_raw_status,
@@ -556,6 +649,10 @@ class FactForgeOrchestrator:
                     unrelated_sources=[
                         str(s["source_id"]) for s in claim_evidence["unrelated_sources"]
                     ],
+                    verified_evidence=[
+                        VerifiedEvidenceEntry(**item)
+                        for item in claim_evidence.get("verified_evidence", [])
+                    ],
                     dispatched_retries=dispatched_retries,
                     retry_history=retry_history,
                     confidence=confidence,
@@ -563,14 +660,24 @@ class FactForgeOrchestrator:
                 )
             )
 
+        resolution_summary = self._build_resolution_summary(
+            pipeline_completed=True,
+            claim_results=claim_results,
+            status_counts=status_counts,
+            retry_exhausted_count=retry_exhausted_count,
+            sub_questions=sub_questions,
+        )
+
         # Step 6: Report synthesis
         synthesized_report: Optional[SynthesizedReport] = None
         if synthesize:
+            self._emit_progress(f"Synthesizing verification report for {len(claim_results)} claim(s)...")
             synthesized_report = self.synthesizer.synthesize(
                 original_query=original_query,
                 sub_questions=sub_questions,
                 claims=claim_results,
                 sources=source_metadata,
+                resolution_summary=resolution_summary,
             )
 
         transitions = self._collect_transitions()
@@ -591,6 +698,47 @@ class FactForgeOrchestrator:
             )
         )
 
+        independent_id_set = {str(s.get("source_id", "")) for s in independent_sources}
+        sanitized_sources_meta = [
+            {
+                "source_id": str(src.get("source_id", "")),
+                "url": str(src.get("url", "")),
+                "domain": str(src.get("domain", "")),
+                "title": str(src.get("title", "")),
+                "published_date": src.get("published_date"),
+                "fetched_at": src.get("fetched_at"),
+                "sub_question_id": src.get("sub_question_id"),
+                "is_independent": sid in independent_id_set,
+            }
+            for sid, src in source_metadata.items()
+        ]
+        sanitized_sub_questions = [
+            {
+                "sub_question_id": str(sq.get("sub_question_id", "")),
+                "question_text": str(sq.get("question_text", "")),
+                "search_queries_used": list(sq.get("search_queries_used", []))
+                if isinstance(sq.get("search_queries_used"), list)
+                else [],
+            }
+            for sq in sub_questions
+            if isinstance(sq, dict)
+        ]
+        sanitized_extracted_claims = [
+            {
+                "claim_id": str(c.get("claim_id", "")),
+                "sub_question_id": str(c.get("sub_question_id", "")),
+                "source_id": str(c.get("source_id", "")),
+                "alternate_source_ids": [
+                    str(s) for s in c.get("alternate_source_ids", []) if s
+                ],
+                "claim_text": str(c.get("claim_text", "")),
+                "exact_quote": str(c.get("exact_quote", "")),
+                "confidence_at_retrieval": c.get("confidence_at_retrieval"),
+            }
+            for c in claims
+            if isinstance(c, dict)
+        ]
+
         # Step 7: Final result
         return OrchestrationRunResult(
             status="completed",
@@ -604,8 +752,14 @@ class FactForgeOrchestrator:
             transition_log=transitions,
             unresolved_retry_queue=unresolved_retry_queue,
             synthesized_report=synthesized_report,
+            sub_questions=sanitized_sub_questions,
+            sources_metadata=sanitized_sources_meta,
+            extracted_claims_metadata=sanitized_extracted_claims,
             summary={
                 "total_claims": len(claims),
+                "total_claims_before_dedup": len(raw_claims),
+                "deduplicated_claims_count": deduplicated_claims_count,
+                "verification_cache_hits": int(getattr(self.verifier, "cache_hits", 0)),
                 **status_counts,
                 "resolved_on_retry": resolved_on_retry,
                 "retry_exhausted": retry_exhausted_count,
@@ -614,12 +768,6 @@ class FactForgeOrchestrator:
                 "transition_count": len(transitions),
                 "overall_confidence": avg_conf,
                 "overall_confidence_label": overall_label,
-                **self._build_resolution_summary(
-                    pipeline_completed=True,
-                    claim_results=claim_results,
-                    status_counts=status_counts,
-                    retry_exhausted_count=retry_exhausted_count,
-                    sub_questions=sub_questions,
-                ),
+                **resolution_summary,
             },
         )
