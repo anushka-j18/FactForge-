@@ -7,6 +7,7 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
 
 from pydantic import ValidationError
 
+from src.data.text_normalization import extract_meaningful_tokens
 from .confidence import ConfidenceScorer
 from .schemas import (
     ClaimEvidenceEntry,
@@ -30,11 +31,11 @@ Your task is to summarize ONLY the verified claims, confidence scores, sub-quest
 STRICT RULES:
 1. Closed-world IDs ONLY: Do NOT invent claim IDs (CLM-*), source IDs (SRC-*), sub-question IDs (SUB-*), or URLs. Every ID you mention must come verbatim from the supplied allowed lists.
 2. Include EVERY supplied sub_question_id as a key in `sub_question_summaries` exactly once and NEVER add extra sub-question IDs.
-3. For any sub-question whose `overall_status` is `no_claims`, note ONLY inside `sub_question_summaries[sub_question_id]` that it remained unanswered because zero claims were retrieved for that sub-question — NEVER state in `executive_summary` that zero or no verified claims exist overall when any claims are present.
-4. Do NOT change verification statuses or upgrade unsupported, contradicted, or failed claims into supported claims.
+3. For any sub-question whose `overall_status` is `no_claims`, note ONLY inside `sub_question_summaries[sub_question_id]` that it remained unanswered because zero claims were retrieved for that sub-question — NEVER state in `executive_summary` that zero or no verified claims exist overall when any claims are present, and NEVER describe an unanswered `no_claims` sub-question as officially announced, confirmed, or verified.
+4. Do NOT change verification statuses or upgrade unsupported, contradicted, or failed claims into supported claims, and NEVER convert extracted `unsupported` claims into stated facts. When `supported == 0` and `partially_supported == 0` with `unsupported > 0`, explicitly state in both `executive_summary` and the sub-question summary that the claims remain unsupported/unverified.
 5. Only mention contradictions or conflicting sources when contradicted > 0.
 6. Do NOT cite unrelated or unavailable source IDs.
-7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations. Only describe verdict categories (supported, partially_supported, contradicted, unsupported, failed) with count > 0. When partially_supported > 0, `executive_summary` MUST explicitly acknowledge the partially supported finding(s).
+7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations. Only describe verdict categories (supported, partially_supported, contradicted, unsupported, failed) with count > 0. When partially_supported > 0, `executive_summary` MUST explicitly acknowledge the partially supported finding(s). Mixed outcomes must explicitly distinguish supported/partially supported findings from unsupported claims and unanswered sub-questions.
 8. Return ONLY a valid JSON object matching the requested narrative schema (supporting citations, conflicts, and limitations will be assembled deterministically).
 """
 
@@ -88,6 +89,41 @@ class ReportSynthesizer:
         r"\b(?:partially[\s-]+supported|partially_supported|partial\s+support|single[\s-]+source\s+support)\b",
         flags=re.IGNORECASE,
     )
+    _UNSUPPORTED_ACK_RE = re.compile(
+        r"\b(?:"
+        r"unsupported"
+        r"|unverified"
+        r"|uncorroborated"
+        r"|not\s+(?:independently\s+)?(?:verified|supported|confirmed|corroborated|established)"
+        r"|could\s+not\s+be\s+(?:verified|confirmed|supported)"
+        r"|remain(?:s|ed)?\s+(?:unresolved|unverified|unsupported|uncorroborated)"
+        r"|lack(?:s|ed|ing)?\s+(?:corroborating|supporting)\s+(?:evidence|sources?)"
+        r")\b",
+        flags=re.IGNORECASE,
+    )
+    _NO_CLAIMS_ACK_RE = re.compile(
+        r"\b(?:"
+        r"unanswered"
+        r"|no\s+(?:verified\s+|extracted\s+)?claims"
+        r"|zero\s+(?:verified\s+|extracted\s+)?claims"
+        r"|no\s+(?:usable\s+)?sources"
+        r"|not\s+answered"
+        r"|remain(?:s|ed)?\s+unverified"
+        r")\b",
+        flags=re.IGNORECASE,
+    )
+    _UNVERIFIED_CONFIRMATION_RE = re.compile(
+        r"\b(?:"
+        r"officially\s+(?:announced|released|confirmed|verified|supported)"
+        r"|(?:was|is|are|were|has\s+been|have\s+been)\s+(?:officially\s+)?(?:announced|confirmed|verified|established|supported|proven)"
+        r")\b",
+        flags=re.IGNORECASE,
+    )
+    _ASSERTIVE_FACT_VERB_RE = re.compile(
+        r"\b(?:is|are|was|were|introduces|introduced|adds|added|includes|included|supports|supported|provides|provided|announced|released)\b",
+        flags=re.IGNORECASE,
+    )
+    _SYNTH_GENERIC_TOKENS = frozenset({"claim", "claims", "fact", "facts", "evidence", "source", "sources"})
 
     @staticmethod
     def _supports_max_new_tokens(generate_fn: Any) -> bool:
@@ -502,6 +538,22 @@ class ReportSynthesizer:
                 f"contradicted={con_count}, unsupported={unsup_count}). "
                 "Do NOT state in executive_summary that no verified claims exist or are available.\n"
             )
+            if sup_count == 0 and part_count == 0 and unsup_count > 0:
+                claims_presence_rule += (
+                    f"ALL-UNSUPPORTED TEMPLATE: supported=0 and partially_supported=0 — ALL {unsup_count} evaluated claim(s) remain UNSUPPORTED. "
+                    "NEVER narrate extracted unsupported claims as established facts. "
+                    f"Use this pattern in executive_summary: 'All {unsup_count} evaluated claim(s) remain unsupported/unverified after verification "
+                    "(confidence LOW), so the assertions could not be established from independent evidence.'\n"
+                )
+            elif (sup_count + part_count) > 0 and unsup_count > 0:
+                unsupported_ids = [
+                    c.claim_id for c in claims if c.effective_status == "unsupported"
+                ]
+                claims_presence_rule += (
+                    f"MIXED-OUTCOME TEMPLATE: Separate verified findings from unsupported claim(s) {unsupported_ids}. "
+                    "State what is supported or partially supported first, then explicitly label unsupported claim(s) as 'unsupported' — "
+                    "NEVER present unsupported claim(s) as established fact.\n"
+                )
             if part_count > 0:
                 claims_presence_rule += (
                     f"PARTIAL SUPPORT REQUIREMENT: {part_count} claim(s) are partially_supported — "
@@ -515,8 +567,10 @@ class ReportSynthesizer:
         if has_unanswered and claim_count > 0:
             no_claims_rule = (
                 f"UNANSWERED SUB-QUESTION GUIDANCE: Only {context['unanswered_sq_ids']} remained unanswered; "
-                f"report that solely inside sub_question_summaries for {context['unanswered_sq_ids']}, while "
-                f"executive_summary reports BOTH what {answered_sq_ids} found and that {context['unanswered_sq_ids']} remained unanswered.\n"
+                f"report that solely inside sub_question_summaries for {context['unanswered_sq_ids']} "
+                "(NEVER say they are 'officially announced', 'confirmed', or 'verified'), while "
+                f"executive_summary reports BOTH the verified/unsupported claim outcome of {answered_sq_ids} "
+                f"and explicitly states that {context['unanswered_sq_ids']} remained unanswered.\n"
             )
         elif has_unanswered:
             no_claims_rule = (
@@ -530,27 +584,39 @@ class ReportSynthesizer:
             if has_conflicts
             else "Since contradicted == 0, do NOT mention contradictions or conflicting sources.\n"
         )
-        narrative_subq_schema = {
-            sq_id: (
-                (
-                    f"State that {sq_id} remained unanswered because zero claims were retrieved for this sub-question."
+        narrative_subq_schema = {}
+        for sq_id in allowed_subq_ids:
+            sq_status = context["subq_meta"][sq_id]["overall_status"]
+            if sq_status == "no_claims":
+                narrative_subq_schema[sq_id] = (
+                    f"State explicitly that {sq_id} remained unanswered because zero claims were retrieved for this sub-question (never claim confirmation or official announcement)."
                     if claim_count > 0
-                    else f"State explicitly that no verified claims were extracted for {sq_id}."
+                    else f"State explicitly that no verified claims were extracted for {sq_id} and it remains unanswered."
                 )
-                if context["subq_meta"][sq_id]["overall_status"] == "no_claims"
-                else f"Concise 1-2 sentence grounded summary for {sq_id} using ONLY its claims/sources."
+            elif sq_status == "unsupported":
+                narrative_subq_schema[sq_id] = (
+                    f"State explicitly that the claim(s) for {sq_id} remain unsupported/unverified with no corroborating sources (do NOT narrate unsupported claims as facts)."
+                )
+            else:
+                narrative_subq_schema[sq_id] = (
+                    f"Concise 1-2 sentence grounded summary for {sq_id} using ONLY its verified claims/sources, noting any unsupported claims."
+                )
+
+        if sup_count == 0 and part_count == 0 and unsup_count > 0:
+            exec_schema_hint = (
+                f"Concise 2-3 sentence summary explicitly stating that all {unsup_count} evaluated claim(s) remain unsupported/unverified "
+                "with no verified facts established, plus any unanswered sub-questions and limitations (do NOT present claim text as fact)."
             )
-            for sq_id in allowed_subq_ids
-        }
-        exec_schema_hint = (
-            f"Concise 2-4 sentence summary explicitly using the words 'partially supported' to describe the "
-            f"{part_count} partially supported finding(s), reporting non-zero verdict counts, confidence score, and limitations."
-            if part_count > 0
-            else (
-                "Concise 2-4 sentence summary accurately stating the verified findings, "
+        elif part_count > 0:
+            exec_schema_hint = (
+                f"Concise 2-4 sentence summary explicitly using the words 'partially supported' to describe the "
+                f"{part_count} partially supported finding(s), clearly distinguishing any unsupported/unanswered items, verdict counts, and confidence."
+            )
+        else:
+            exec_schema_hint = (
+                "Concise 2-4 sentence summary accurately stating supported findings separately from any unsupported/unanswered items, "
                 "non-zero verdict counts, heuristic confidence score, and limitations."
             )
-        )
         schema_example = json.dumps(
             {
                 "executive_summary": exec_schema_hint,
@@ -608,6 +674,124 @@ class ReportSynthesizer:
             return True
         return False
 
+    @classmethod
+    def _find_unqualified_unsupported_sentence(
+        cls, exec_summary: str, context: Dict[str, Any]
+    ) -> Optional[str]:
+        """
+        Return the ID of an unsupported claim if an executive_summary sentence narrates it as an
+        established fact without qualifying it as unsupported/unverified and without backing by
+        an independently supported or partially_supported claim.
+        """
+        unsupported_claims: List[OrchestratedClaimResult] = []
+        verified_claims: List[OrchestratedClaimResult] = []
+        verified_tokens: Set[str] = set()
+
+        for meta in context["subq_meta"].values():
+            for claim in meta.get("claims", []):
+                if claim.effective_status == "unsupported":
+                    unsupported_claims.append(claim)
+                elif claim.effective_status in ("supported", "partially_supported"):
+                    verified_claims.append(claim)
+                    verified_tokens |= (
+                        extract_meaningful_tokens(claim.claim_text) - cls._SYNTH_GENERIC_TOKENS
+                    )
+
+        if not unsupported_claims:
+            return None
+
+        verified_claim_token_sets = [
+            extract_meaningful_tokens(vc.claim_text) - cls._SYNTH_GENERIC_TOKENS
+            for vc in verified_claims
+        ]
+        sentences = [
+            s.strip()
+            for s in re.split(
+                r"(?<=[.!?;])\s+|\n+|,\s+(?:while|whereas|but|however)\s+|\s+(?:while|whereas)\s+",
+                (exec_summary or "").strip(),
+                flags=re.IGNORECASE,
+            )
+            if s.strip()
+        ]
+        for sent in sentences:
+            if cls._UNSUPPORTED_ACK_RE.search(sent):
+                continue
+            if not cls._ASSERTIVE_FACT_VERB_RE.search(sent):
+                continue
+            sent_tokens = extract_meaningful_tokens(sent) - cls._SYNTH_GENERIC_TOKENS
+            for uc in unsupported_claims:
+                if uc.claim_id in sent:
+                    return uc.claim_id
+                u_tokens = extract_meaningful_tokens(uc.claim_text) - cls._SYNTH_GENERIC_TOKENS
+                if not u_tokens:
+                    continue
+                overlap_all = sent_tokens & u_tokens
+                u_unique = u_tokens - verified_tokens
+                overlap_unique = sent_tokens & u_unique
+                min_overlap = min(3, len(u_tokens))
+                if len(overlap_all) < min_overlap:
+                    continue
+                has_unique_trigger = (
+                    len(overlap_unique) >= min(2, len(u_unique))
+                    if u_unique
+                    else (not verified_tokens and len(overlap_all) >= 2)
+                )
+                if not has_unique_trigger:
+                    continue
+                max_verified_overlap = max(
+                    (len(sent_tokens & vt) for vt in verified_claim_token_sets),
+                    default=0,
+                )
+                if max_verified_overlap <= len(overlap_all):
+                    return uc.claim_id
+        return None
+
+    @classmethod
+    def _find_unverified_no_claims_confirmation(
+        cls, exec_summary: str, context: Dict[str, Any]
+    ) -> Optional[str]:
+        """
+        Return the sub_question_id of an unanswered ('no_claims') sub-question if executive_summary
+        asserts unverified confirmation or official announcement for that sub-question.
+        """
+        unanswered_ids = list(context.get("unanswered_sq_ids", []))
+        if not unanswered_ids:
+            return None
+
+        verified_tokens: Set[str] = set()
+        for meta in context["subq_meta"].values():
+            for claim in meta.get("claims", []):
+                if claim.effective_status in ("supported", "partially_supported"):
+                    verified_tokens |= (
+                        extract_meaningful_tokens(claim.claim_text) - cls._SYNTH_GENERIC_TOKENS
+                    )
+
+        sentences = [
+            s.strip()
+            for s in re.split(
+                r"(?<=[.!?;])\s+|\n+|,\s+(?:while|whereas|but|however)\s+|\s+(?:while|whereas)\s+",
+                (exec_summary or "").strip(),
+                flags=re.IGNORECASE,
+            )
+            if s.strip()
+        ]
+        for sq_id in unanswered_ids:
+            sq_meta = context["subq_meta"][sq_id]
+            q_tokens = extract_meaningful_tokens(sq_meta["question_text"]) - cls._SYNTH_GENERIC_TOKENS
+            q_facet = q_tokens - verified_tokens
+            if not q_facet:
+                q_facet = q_tokens
+            for sent in sentences:
+                sent_tokens = extract_meaningful_tokens(sent) - cls._SYNTH_GENERIC_TOKENS
+                targets_unanswered = sq_id in sent or (
+                    bool(q_facet) and len(sent_tokens & q_facet) >= min(2, len(q_facet))
+                )
+                if not targets_unanswered:
+                    continue
+                if cls._has_unnegated_term(sent, cls._UNVERIFIED_CONFIRMATION_RE.pattern):
+                    return sq_id
+        return None
+
     def _validate_semantic_consistency(
         self,
         *,
@@ -653,10 +837,29 @@ class ReportSynthesizer:
                 raise CitationGroundingError(
                     f"Sub-question '{r.sub_question_id}' summary reported contradictions despite 0 contradicting sources."
                 )
-            if meta["overall_status"] in ("unsupported", "failed") and self._BLANKET_ALL_SUPPORTED_RE.search(r.summary):
-                raise CitationGroundingError(
-                    f"Sub-question '{r.sub_question_id}' summary falsely claimed support despite '{meta['overall_status']}' status."
-                )
+            if meta["overall_status"] in ("unsupported", "failed"):
+                if self._BLANKET_ALL_SUPPORTED_RE.search(r.summary):
+                    raise CitationGroundingError(
+                        f"Sub-question '{r.sub_question_id}' summary falsely claimed support despite '{meta['overall_status']}' status."
+                    )
+                if meta["overall_status"] == "unsupported":
+                    if self._has_unnegated_term(r.summary, self._UNVERIFIED_CONFIRMATION_RE.pattern):
+                        raise CitationGroundingError(
+                            f"Sub-question '{r.sub_question_id}' summary claimed confirmation/support despite 'unsupported' status."
+                        )
+                    if not self._UNSUPPORTED_ACK_RE.search(r.summary):
+                        raise CitationGroundingError(
+                            f"Sub-question '{r.sub_question_id}' summary failed to acknowledge its unsupported/unverified status."
+                        )
+            elif meta["overall_status"] == "no_claims":
+                if self._has_unnegated_term(r.summary, self._UNVERIFIED_CONFIRMATION_RE.pattern):
+                    raise CitationGroundingError(
+                        f"Sub-question '{r.sub_question_id}' summary falsely claimed confirmation/announcement despite 'no_claims' status."
+                    )
+                if not self._NO_CLAIMS_ACK_RE.search(r.summary):
+                    raise CitationGroundingError(
+                        f"Sub-question '{r.sub_question_id}' summary failed to indicate it remained unanswered/unverified despite 'no_claims' status."
+                    )
 
         if partially_supported_count == 0 and self._has_unnegated_term(exec_summary, r"\bpartially\s+supported\b"):
             raise CitationGroundingError(
@@ -690,6 +893,37 @@ class ReportSynthesizer:
             if partially_supported_count > 0 and not self._PARTIAL_SUPPORT_ACK_RE.search(exec_summary):
                 raise CitationGroundingError(
                     "Model executive_summary failed to acknowledge partially supported claims present in verified outcomes."
+                )
+
+            # Claim-aware & sub-question-aware validation for unsupported / all-unsupported / no_claims safety
+            if unsupported_count > 0:
+                if (supported_count + partially_supported_count) == 0:
+                    if not self._UNSUPPORTED_ACK_RE.search(exec_summary):
+                        raise CitationGroundingError(
+                            "Model executive_summary failed to acknowledge that all evaluated claims remain unsupported/unverified."
+                        )
+                    if self._has_unnegated_term(exec_summary, self._UNVERIFIED_CONFIRMATION_RE.pattern):
+                        raise CitationGroundingError(
+                            "Model executive_summary asserted confirmed or officially announced facts when all claims are unsupported."
+                        )
+                else:
+                    if not self._UNSUPPORTED_ACK_RE.search(exec_summary):
+                        raise CitationGroundingError(
+                            "Model executive_summary omitted unsupported claim status in a mixed-outcome report."
+                        )
+
+                unqualified_claim_id = self._find_unqualified_unsupported_sentence(
+                    exec_summary, context
+                )
+                if unqualified_claim_id is not None:
+                    raise CitationGroundingError(
+                        f"Model executive_summary presented unsupported claim '{unqualified_claim_id}' as an established fact without noting it is unsupported/unverified."
+                    )
+
+            bad_unanswered_sq = self._find_unverified_no_claims_confirmation(exec_summary, context)
+            if bad_unanswered_sq is not None:
+                raise CitationGroundingError(
+                    f"Model executive_summary asserted official announcement or confirmation for unanswered sub-question '{bad_unanswered_sq}'."
                 )
             for idx, lim in enumerate(qwen_limits):
                 if self._NO_CLAIMS_ASSERTION_RE.search(lim):
@@ -1522,13 +1756,30 @@ class ReportSynthesizer:
                     overall_label=overall_label,
                 )
             except CitationGroundingError as first_val_err:
-                part_hint = (
-                    f" Since partially_supported={int(context['status_counts'].get('partially_supported', 0))} > 0, "
-                    "start executive_summary with a clear sentence using the exact words 'partially supported' "
-                    "(e.g., '<N> claim(s) are partially supported...')."
-                    if int(context["status_counts"].get("partially_supported", 0)) > 0
-                    else ""
-                )
+                sup_c = int(context["status_counts"].get("supported", 0))
+                part_c = int(context["status_counts"].get("partially_supported", 0))
+                unsup_c = int(context["status_counts"].get("unsupported", 0))
+                remedy_bits: List[str] = []
+                if part_c > 0:
+                    remedy_bits.append(
+                        f"Since partially_supported={part_c} > 0, start executive_summary with a clear sentence "
+                        "using the exact words 'partially supported' (e.g., '<N> claim(s) are partially supported...')."
+                    )
+                if sup_c == 0 and part_c == 0 and unsup_c > 0:
+                    remedy_bits.append(
+                        f"Since all {unsup_c} claim(s) are unsupported, state explicitly that all evaluated claims remain unsupported/unverified "
+                        "and do NOT narrate claim assertions as verified facts."
+                    )
+                elif unsup_c > 0:
+                    remedy_bits.append(
+                        "Distinguish verified findings from unsupported claims clearly by labeling unsupported claims as 'unsupported'."
+                    )
+                if context["unanswered_sq_ids"]:
+                    remedy_bits.append(
+                        f"State clearly that {context['unanswered_sq_ids']} remained unanswered/unverified with zero claims — "
+                        "NEVER describe them as officially announced or confirmed."
+                    )
+                part_hint = (" " + " ".join(remedy_bits)) if remedy_bits else ""
                 retry_prompt = (
                     f"{user_prompt}\n\n"
                     f"PREVIOUS SYNTHESIS VALIDATION ERROR:\n{first_val_err}\n"
