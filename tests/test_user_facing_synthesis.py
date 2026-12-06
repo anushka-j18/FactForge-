@@ -6,10 +6,11 @@ from __future__ import annotations
 from datetime import date
 import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import unicodedata
 
 import pymupdf
+import pytest
 
 from src.orchestration import (
     ClaimLifecycleState,
@@ -20,6 +21,10 @@ from src.orchestration import (
     ReportExporter,
     ReportSynthesizer,
 )
+from src.pipeline import FactForgePipeline
+from src.research_agent.agent import ResearchAgent
+from src.research_agent.llm.mock_llm import MockLLMClient
+from src.research_agent.schemas import Source
 
 
 REF_DATE = date(2026, 12, 6)
@@ -281,7 +286,9 @@ def test_mixed_rest_vs_graphql_produces_partial_answer_and_marks_unanswered_part
     assert len(json_payload["synthesized_report"]["unanswered_questions"]) == 3
 
     doc = pymupdf.open(str(pdf_path))
-    pdf_text = unicodedata.normalize("NFKC", "\n".join(page.get_text("text") for page in doc))
+    pdf_text = " ".join(
+        unicodedata.normalize("NFKC", "\n".join(page.get_text("text") for page in doc)).split()
+    )
     doc.close()
     assert "Direct Answer" in pdf_text
     assert "Verified Findings" in pdf_text
@@ -471,3 +478,100 @@ def test_direct_answer_citation_grounding_and_unsupported_claim_blocking() -> No
     assert "SRC-999" not in report_fb.cited_source_ids
     assert all(vf.supporting_source_ids != ["SRC-999"] for vf in report_fb.verified_findings)
     assert any("CitationGroundingError" in lim and "SRC-999" in lim for lim in report_fb.limitations)
+
+
+def test_empty_retrieval_synchronizes_json_formatted_report_markdown_and_pdf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    On empty_retrieval in FactForgePipeline.run_from_query, report.json's
+    synthesized_report.formatted_report (and direct_answer/limitations/unanswered_questions)
+    must match the overridden final state rendered in report.md and report.pdf.
+    """
+
+    class _NoOpFilter:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def filter_independent_sources(
+            self, sources: List[Dict[str, Any]], threshold: float = 0.90
+        ) -> List[Dict[str, Any]]:
+            return list(sources)
+
+    class _EmptySearcher:
+        def __init__(self) -> None:
+            self.last_search_status: str = "idle"
+            self.last_search_error: Optional[str] = None
+            self.search_events: List[Dict[str, Any]] = []
+
+        def clean_search_query(self, query: str) -> str:
+            return query.strip()
+
+        def search_and_scrape(
+            self,
+            sub_question: str,
+            n: int = 5,
+            start_index: int = 1,
+            sub_question_id: Optional[str] = None,
+        ) -> List[Source]:
+            self.last_search_status = "timeout"
+            self.last_search_error = "Simulated search timeout"
+            return []
+
+    monkeypatch.setattr("src.verification.claim_verifier.SourceIndependenceFilter", _NoOpFilter)
+    pipeline = FactForgePipeline.from_config(use_mock=True)
+    agent = ResearchAgent(llm_client=MockLLMClient(), searcher=_EmptySearcher())
+
+    query = "What year was GraphQL XYZ999 released?"
+    result = pipeline.run_from_query(query, research_agent=agent, use_mock=True)
+
+    assert result.summary["empty_retrieval"] is True
+    assert result.synthesized_report is not None
+
+    exported = ReportExporter.export(result, report_dir=tmp_path, generate_pdf=True)
+    md_text = Path(exported["markdown_path"]).read_text(encoding="utf-8")
+    json_payload = json.loads(Path(exported["json_path"]).read_text(encoding="utf-8"))
+    pdf_path = Path(exported["pdf_path"])
+    assert pdf_path.exists()
+
+    sr = json_payload["synthesized_report"]
+    fmt = sr["formatted_report"]
+
+    # JSON formatted_report reflects post-override empty_retrieval state (not stale pre-override summary)
+    assert sr["executive_summary"] == (
+        f"Verification incomplete for '{query}': ResearchAgent returned no usable sources or claims."
+    )
+    assert sr["executive_summary"] in fmt
+    assert sr["overall_verification_outcome"]["resolution_status"] == "incomplete"
+    assert "Resolution Status:** incomplete" in fmt
+    assert "Empty research retrieval: ResearchAgent returned 0 source(s) and 0 extracted claim(s)" in fmt
+    assert "could not be established because no usable sources or verified claims were retrieved" in sr["direct_answer"].lower()
+    assert sr["direct_answer"] in fmt
+    assert sr["verified_findings"] == []
+    assert any(u["category"] == "no_evidence_retrieved" for u in sr["unanswered_questions"])
+    assert all("Search retrieval failed (timeout)." in u["reason"] for u in sr["unanswered_questions"])
+    assert "Search retrieval failed (timeout)." in fmt
+
+    # report.md and report.pdf match JSON direct_answer, 4 user-facing sections, and limitations
+    for heading in (
+        "## 2. Direct Answer",
+        "## 3. Verified Findings",
+        "## 4. Unanswered Questions",
+        "## 5. Confidence and Limitations",
+    ):
+        assert heading in md_text
+    assert sr["direct_answer"] in md_text
+    assert "Search retrieval failed (timeout)." in md_text
+    assert "not probabilities of factual correctness" in md_text
+
+    doc = pymupdf.open(str(pdf_path))
+    pdf_text = " ".join(
+        unicodedata.normalize("NFKC", "\n".join(page.get_text("text") for page in doc)).split()
+    )
+    doc.close()
+    for section in ("Direct Answer", "Verified Findings", "Unanswered Questions", "Confidence and Limitations"):
+        assert section in pdf_text
+    assert "could not be established because no usable sources or verified claims were retrieved" in pdf_text.lower()
+    assert "Search retrieval failed (timeout)." in pdf_text
+    assert "Empty research retrieval: ResearchAgent returned 0 source(s)" in pdf_text

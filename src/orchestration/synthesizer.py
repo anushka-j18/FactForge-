@@ -2020,6 +2020,71 @@ class ReportSynthesizer:
             }
         )
 
+    @classmethod
+    def render_report_markdown(cls, report: SynthesizedReport) -> str:
+        """Render SynthesizedReport.formatted_report deterministically from its structured fields."""
+        return cls._render_markdown_report(
+            original_query=report.original_query,
+            direct_answer=report.direct_answer,
+            executive_summary=report.executive_summary,
+            overall_verification_outcome=report.overall_verification_outcome,
+            sub_reports=report.sub_question_reports,
+            verified_findings=report.verified_findings,
+            unanswered_questions=report.unanswered_questions,
+            key_findings=report.key_findings,
+            claim_evidence=report.claim_evidence,
+            source_citations=report.source_citations,
+            confidence_assessment=report.confidence_assessment,
+            unresolved_claims=report.unresolved_claims,
+            unresolved_conflicts=report.unresolved_conflicts,
+            limitations=report.limitations,
+        )
+
+    @classmethod
+    def synchronize_report_state(
+        cls,
+        report: SynthesizedReport,
+        *,
+        summary: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """
+        Synchronize SynthesizedReport fields and formatted_report after downstream
+        pipeline overrides (e.g. empty_retrieval or appended search/extraction notes).
+        """
+        summary_dict = summary or {}
+        if summary_dict.get("empty_retrieval") and not report.verified_findings:
+            report.direct_answer = (
+                f"A reliable answer to '{report.original_query}' could not be established because "
+                "no usable sources or verified claims were retrieved."
+            )
+            outcome = dict(report.overall_verification_outcome or {})
+            total_sqs = int(outcome.get("total_sub_questions", len(report.sub_question_reports)))
+            outcome["resolution_status"] = str(summary_dict.get("resolution_status", "incomplete"))
+            outcome["verification_succeeded"] = bool(summary_dict.get("verification_succeeded", False))
+            outcome["all_claims_resolved"] = bool(summary_dict.get("all_claims_resolved", False))
+            outcome["summary_text"] = (
+                f"Verification incomplete for '{report.original_query}': "
+                f"0 usable claims verified across {total_sqs} sub-question(s) (empty retrieval)."
+            )
+            report.overall_verification_outcome = outcome
+
+        search_errors_by_sq: Dict[str, str] = {}
+        for s_err in summary_dict.get("search_errors", []) or []:
+            if isinstance(s_err, dict):
+                sq_ref = str(s_err.get("sub_question_id", "")).strip()
+                if sq_ref:
+                    search_errors_by_sq[sq_ref] = str(s_err.get("status", "provider_error"))
+
+        if search_errors_by_sq and report.unanswered_questions:
+            for uq in report.unanswered_questions:
+                if uq.category == "no_evidence_retrieved" and uq.sub_question_id in search_errors_by_sq:
+                    err_tag = f"Search retrieval failed ({search_errors_by_sq[uq.sub_question_id]})."
+                    if err_tag not in uq.reason:
+                        uq.reason = f"{uq.reason.rstrip()} {err_tag}".strip()
+
+        report.limitations = cls._dedup_preserve(report.limitations)
+        report.formatted_report = cls.render_report_markdown(report)
+
     @staticmethod
     def _render_markdown_report(
         *,
@@ -2081,6 +2146,10 @@ class ReportSynthesizer:
                             lines.append(
                                 f"  - **{cid}** (`{ce.effective_status.upper()}` — not verified): {ce.claim_text}"
                             )
+        elif not sub_reports and not claim_evidence:
+            lines.append(
+                "- No usable evidence or sub-question findings were retrieved for this query."
+            )
         else:
             lines.append("- All sub-questions were answered with verified findings and no unsupported claims remain.")
 

@@ -153,11 +153,11 @@ class ReportExporter:
                 lines.append("### Questions With No Retrieved Evidence")
                 for u in no_ev:
                     s_err = search_errors_by_sq.get(u.sub_question_id)
-                    err_note = (
-                        f" Search retrieval failed ({s_err.get('status', 'error')})."
-                        if s_err is not None
-                        else ""
-                    )
+                    err_note = ""
+                    if s_err is not None:
+                        candidate = f"Search retrieval failed ({s_err.get('status', 'error')})."
+                        if candidate not in u.reason:
+                            err_note = f" {candidate}"
                     lines.append(
                         f"- **{u.sub_question_id}** (`{u.overall_status}`): {u.question_text} — "
                         f"{u.reason}{err_note}"
@@ -188,6 +188,19 @@ class ReportExporter:
                 lines.append(
                     f"- **{sq_id}** (`no_claims`): {q_text} — No usable claims or evidence were retrieved.{err_note}"
                 )
+        elif result.claims and any(
+            c.effective_status in ("unsupported", "contradicted", "failed") for c in result.claims
+        ):
+            lines.append("### Evaluated Claims / Parts With Insufficient Evidence")
+            for c in result.claims:
+                if c.effective_status in ("unsupported", "contradicted", "failed"):
+                    lines.append(
+                        f"- **{c.claim_id}** (`{c.sub_question_id}` | `{c.effective_status.upper()}` — not verified): {c.claim_text}"
+                    )
+        elif not result.sub_questions and not result.claims:
+            lines.append(
+                "- No usable evidence or sub-question findings were retrieved for this query."
+            )
         else:
             lines.append(
                 "- All sub-questions were answered with verified findings and no unsupported claims remain."
@@ -212,22 +225,24 @@ class ReportExporter:
             lines.append(f"- {report.confidence_assessment['assessment_text']}")
         lines.append(f"- **Heuristic Note:** {heuristic_note}")
         lines.append("- **Major Limitations Affecting This Answer:**")
-        if result.validation and not result.validation.get("is_valid", True):
-            for err in result.validation.get("errors", []):
-                lines.append(f"  - [Validation Error] {err}")
+        validation_errors = list(result.validation.get("errors", [])) if result.validation and not result.validation.get("is_valid", True) else []
+        for err in validation_errors:
+            lines.append(f"  - [Validation Error] {err}")
         if report is not None and report.limitations:
+            validation_error_set = set(validation_errors)
             filtered_lims = [
                 lim
                 for lim in report.limitations
-                if "not factual truth probabilities" not in lim.lower()
+                if lim not in validation_error_set
+                and "not factual truth probabilities" not in lim.lower()
                 and "not probabilities of factual correctness" not in lim.lower()
             ]
             if filtered_lims:
                 for lim in filtered_lims:
                     lines.append(f"  - {lim}")
-            elif not result.validation or result.validation.get("is_valid", True):
+            elif not validation_errors:
                 lines.append("  - No additional major limitations recorded.")
-        elif not result.validation or result.validation.get("is_valid", True):
+        elif not validation_errors:
             lines.append("  - No additional major limitations recorded.")
 
         lines.extend(

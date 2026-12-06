@@ -734,5 +734,9 @@ class FactForgePipeline:
                     s_note = f"Search retrieval failed for {sq_ref} ({st}): {detail}"
                     if s_note not in result.synthesized_report.limitations:
                         result.synthesized_report.limitations.append(s_note)
+            ReportSynthesizer.synchronize_report_state(
+                result.synthesized_report,
+                summary=result.summary,
+            )
 
         return result
