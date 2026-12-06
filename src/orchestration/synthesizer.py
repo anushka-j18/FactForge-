@@ -614,54 +614,52 @@ class ReportSynthesizer:
             sq_status = context["subq_meta"][sq_id]["overall_status"]
             if sq_status == "no_claims":
                 narrative_subq_schema[sq_id] = (
-                    f"State explicitly that {sq_id} remained unanswered because zero claims were retrieved for this sub-question (never claim confirmation or official announcement)."
-                    if claim_count > 0
-                    else f"State explicitly that no verified claims were extracted for {sq_id} and it remains unanswered."
+                    f"{sq_id} remained unanswered (zero claims retrieved; never assert confirmation)."
                 )
             elif sq_status == "unsupported":
                 narrative_subq_schema[sq_id] = (
-                    f"State explicitly that the claim(s) for {sq_id} remain unsupported/unverified with no corroborating sources (do NOT narrate unsupported claims as facts)."
+                    f"Claims for {sq_id} remain unsupported/unverified (do not state as facts)."
+                )
+            elif sq_status == "contradicted":
+                narrative_subq_schema[sq_id] = (
+                    f"Sources conflict on {sq_id} (cite supporting and contradicting SRC-* IDs)."
                 )
             else:
                 narrative_subq_schema[sq_id] = (
-                    f"Concise 1-2 sentence grounded summary for {sq_id} using ONLY its verified claims/sources, noting any unsupported claims."
+                    f"1-sentence grounded summary for {sq_id} citing valid SRC-* IDs."
                 )
 
         if sup_count == 0 and part_count == 0:
             direct_answer_hint = (
-                "Explicitly state that a reliable answer to the original query could not be established because "
-                "all evaluated claims remain unsupported/unverified or no usable evidence was retrieved (do NOT state unsupported claim assertions as facts)."
+                "State that a reliable answer could not be established from available evidence "
+                "(no unsupported claims as facts)."
             )
             exec_schema_hint = (
-                f"Concise 2-3 sentence summary explicitly stating that all {unsup_count} evaluated claim(s) remain unsupported/unverified "
-                "with no verified facts established, plus any unanswered sub-questions and limitations (do NOT present claim text as fact)."
+                f"2-3 sentences: state all {unsup_count} claim(s) remain unsupported/unverified, "
+                "plus unanswered sub-questions and limitations."
                 if unsup_count > 0
-                else "Concise 2-3 sentence summary explicitly stating that no verified claims were established and noting unanswered sub-questions and limitations."
+                else "2-3 sentences: state no verified claims were established plus unanswered sub-questions and limitations."
             )
         elif part_count > 0 or unsup_count > 0 or con_count > 0 or has_unanswered:
             direct_answer_hint = (
-                "Clear, natural-language partial answer to ORIGINAL QUERY constructed strictly from ONLY supported and partially_supported claims "
-                "with inline source citations (e.g. [SRC-001]), qualifying partially supported findings, and explicitly noting which parts remain "
-                "unanswered or unsupported without presenting unsupported/contradicted claims as facts."
+                "Natural-language partial answer from supported/partially_supported claims with [SRC-*] citations; "
+                "note unanswered/unsupported parts without stating unsupported claims as facts."
             )
             if part_count > 0:
                 exec_schema_hint = (
-                    f"Concise 2-4 sentence summary explicitly using the words 'partially supported' to describe the "
-                    f"{part_count} partially supported finding(s), clearly distinguishing any unsupported/unanswered items, verdict counts, and confidence."
+                    f"2-3 sentences explicitly using the words 'partially supported' for the {part_count} partial finding(s), "
+                    "plus unsupported/unanswered counts and confidence."
                 )
             else:
                 exec_schema_hint = (
-                    "Concise 2-4 sentence summary accurately stating supported findings separately from any unsupported/unanswered items, "
-                    "non-zero verdict counts, heuristic confidence score, and limitations."
+                    "2-3 sentences separating supported findings from unsupported/unanswered counts and confidence."
                 )
         else:
             direct_answer_hint = (
-                "Clear, natural-language direct answer to ORIGINAL QUERY constructed strictly from the verified supported claims "
-                "with inline supporting source citations (e.g. [SRC-001])."
+                "Clear natural-language answer grounded in verified supported claims with [SRC-*] citations."
             )
             exec_schema_hint = (
-                "Concise 2-4 sentence summary accurately stating supported findings separately from any unsupported/unanswered items, "
-                "non-zero verdict counts, heuristic confidence score, and limitations."
+                "2-3 sentences summarizing verified findings, non-zero verdict counts, heuristic confidence, and limitations."
             )
         schema_example = json.dumps(
             {
@@ -676,7 +674,7 @@ class ReportSynthesizer:
             f"ORIGINAL QUERY: {original_query}\n"
             f"OVERALL CONFIDENCE: {overall_conf} ({overall_label})\n"
             f"OVERALL VERIFICATION OUTCOME: {json.dumps(outcome_summary)}\n\n"
-            f"ALLOWED sub_question_id VALUES (include EVERY ID below once; never invent extras): "
+            f"ALLOWED sub_question_id VALUES (include EVERY ID below once as a key in sub_question_summaries; never invent extras): "
             f"{json.dumps(allowed_subq_ids)}\n"
             f"ALLOWED claim_id VALUES (never invent claim IDs): {json.dumps(allowed_claim_ids)}\n"
             f"ALLOWED citable source_id VALUES (supporting/contradicting only; never cite unrelated sources or invent IDs): "
@@ -687,8 +685,9 @@ class ReportSynthesizer:
             f"{claims_presence_rule}"
             f"{no_claims_rule}"
             f"{conflict_rule}"
-            "Return ONLY a valid JSON object matching this concise narrative schema "
-            "(all citations, claim verdicts, and limitations will be assembled deterministically):\n"
+            f"REQUIRED KEYS IN sub_question_summaries: {json.dumps(allowed_subq_ids)}\n"
+            "Return ONLY a valid JSON object matching this compact schema "
+            "(citations, verified findings, conflicts, and limitations are assembled deterministically):\n"
             f"{schema_example}"
         )
 
@@ -700,8 +699,8 @@ class ReportSynthesizer:
             prefix = (text or "")[start:match.start()]
             # Split at sentence/clause boundaries so a negation earlier in the sentence doesn't mask a later clause
             clause_prefix = re.split(r"[.;,!?\n]", prefix)[-1]
-            suffix = (text or "")[match.end():match.end() + 6]
-            if re.match(r"\s*[:=]\s*0\b", suffix):
+            suffix = (text or "")[match.end():match.end() + 8]
+            if re.match(r"\s*[:=]\s*(?:0\b|\[\])", suffix):
                 continue
             if re.search(r"\b(?:no|zero|0|without|not|neither)\b", clause_prefix, flags=re.IGNORECASE):
                 continue
@@ -713,8 +712,8 @@ class ReportSynthesizer:
         for match in re.finditer(pattern, text or "", flags=re.IGNORECASE):
             start = max(0, match.start() - 32)
             clause_prefix = re.split(r"[.;,!?\n]", (text or "")[start:match.start()])[-1]
-            suffix = (text or "")[match.end():match.end() + 6]
-            if re.match(r"\s*[:=]\s*0\b", suffix):
+            suffix = (text or "")[match.end():match.end() + 8]
+            if re.match(r"\s*[:=]\s*(?:0\b|\[\])", suffix):
                 continue
             if re.search(r"\b(?:no|zero|0|without|not|neither|none)\b", clause_prefix, flags=re.IGNORECASE):
                 continue
@@ -1435,30 +1434,7 @@ class ReportSynthesizer:
 
         for sq_id in context["subq_order"]:
             meta = subq_meta[sq_id]
-            sq_claims: List[OrchestratedClaimResult] = meta["claims"]
-
-            if not sq_claims:
-                summary = (
-                    f"No verified claims were extracted for sub-question {sq_id} "
-                    f"('{meta['question_text']}'); this sub-question remains unanswered based on available evidence."
-                )
-            else:
-                parts: List[str] = []
-                for c in sq_claims:
-                    sup = [s for s in c.supporting_sources if s in source_map]
-                    con = [s for s in c.contradicting_sources if s in source_map]
-                    extra_bits: List[str] = []
-                    if c.evaluation_errors:
-                        extra_bits.append(f"evaluation_errors={len(c.evaluation_errors)}")
-                    if c.exhaustion_reason is not None:
-                        extra_bits.append(f"exhausted={c.exhaustion_reason.value}")
-                    extra = f"; {'; '.join(extra_bits)}" if extra_bits else ""
-                    parts.append(
-                        f"{c.claim_id} [{c.effective_status}, confidence={c.confidence.score:.2f} "
-                        f"({c.confidence.label})]: '{c.claim_text}' "
-                        f"(supporting={sup}, contradicting={con}{extra})."
-                    )
-                summary = " ".join(parts)
+            summary = self._format_deterministic_subq_summary(sq_id, meta, source_map)
 
             sub_reports.append(
                 SubQuestionReport(
@@ -1527,12 +1503,141 @@ class ReportSynthesizer:
         )
 
     @staticmethod
+    def _format_deterministic_subq_summary(
+        sq_id: str,
+        meta: Dict[str, Any],
+        source_map: Dict[str, Dict[str, Any]],
+    ) -> str:
+        """Render a single grounded sub-question summary deterministically from orchestrated claims."""
+        sq_claims: List[OrchestratedClaimResult] = meta.get("claims", [])
+        if not sq_claims:
+            return (
+                f"No verified claims were extracted for sub-question {sq_id} "
+                f"('{meta.get('question_text', '')}'); this sub-question remains unanswered based on available evidence."
+            )
+        parts: List[str] = []
+        for c in sq_claims:
+            sup = [s for s in c.supporting_sources if s in source_map]
+            con = [s for s in c.contradicting_sources if s in source_map]
+            extra_bits: List[str] = []
+            if c.evaluation_errors:
+                extra_bits.append(f"evaluation_errors={len(c.evaluation_errors)}")
+            if c.exhaustion_reason is not None:
+                extra_bits.append(f"exhausted={c.exhaustion_reason.value}")
+            extra = f"; {'; '.join(extra_bits)}" if extra_bits else ""
+            parts.append(
+                f"{c.claim_id} [{c.effective_status}, confidence={c.confidence.score:.2f} "
+                f"({c.confidence.label})]: '{c.claim_text}' "
+                f"(supporting={sup}, contradicting={con}{extra})."
+            )
+        return " ".join(parts)
+
+    def _try_recover_omitted_subq_summaries(
+        self,
+        *,
+        raw_json: Any,
+        original_query: str,
+        claims: List[OrchestratedClaimResult],
+        source_map: Dict[str, Dict[str, Any]],
+        context: Dict[str, Any],
+        overall_conf: float,
+        overall_label: Literal["HIGH", "MEDIUM", "LOW"],
+    ) -> Optional[SynthesizedReport]:
+        """
+        Attempt safe deterministic recovery when Qwen omits one or more `sub_question_summaries`
+        keys after corrective retry, without relaxing ID, citation, or Phase 21 safety checks.
+
+        Recovery is permitted only when:
+        - `sub_question_summaries` is a non-empty dict with no unknown keys,
+        - every omitted key is either `no_claims` OR accompanied by a non-empty `direct_answer`, and
+        - the recovered JSON passes full `_validate_and_build_qwen_report()` validation.
+        """
+        if not isinstance(raw_json, dict) or "sub_question_reports" in raw_json:
+            return None
+        raw_sq_map = raw_json.get("sub_question_summaries")
+        if not isinstance(raw_sq_map, dict) or not raw_sq_map:
+            return None
+
+        subq_meta = context["subq_meta"]
+        if set(raw_sq_map.keys()) - set(subq_meta.keys()):
+            return None
+        missing_sqs = [sq_id for sq_id in context["subq_order"] if sq_id not in raw_sq_map]
+        if not missing_sqs:
+            return None
+
+        has_direct_answer = isinstance(raw_json.get("direct_answer"), str) and bool(
+            raw_json["direct_answer"].strip()
+        )
+        for sq_id in missing_sqs:
+            if subq_meta[sq_id]["overall_status"] != "no_claims" and not has_direct_answer:
+                return None
+
+        recovered_sq_map = dict(raw_sq_map)
+        for sq_id in missing_sqs:
+            recovered_sq_map[sq_id] = self._format_deterministic_subq_summary(
+                sq_id, subq_meta[sq_id], source_map
+            )
+
+        recovered_json = dict(raw_json)
+        recovered_json["sub_question_summaries"] = recovered_sq_map
+        recovered_report = self._validate_and_build_qwen_report(
+            raw_json=recovered_json,
+            original_query=original_query,
+            claims=claims,
+            source_map=source_map,
+            context=context,
+            overall_conf=overall_conf,
+            overall_label=overall_label,
+        )
+        recovery_note = (
+            f"Omitted sub-question summary key(s) {missing_sqs} in LLM synthesis output "
+            "were deterministically filled from grounded orchestration data."
+        )
+        if recovery_note not in recovered_report.limitations:
+            recovered_report.limitations.append(recovery_note)
+        recovered_report.formatted_report = self.render_report_markdown(recovered_report)
+        return recovered_report
+
+    @staticmethod
     def _format_claim_statement(claim: OrchestratedClaimResult, source_map: Dict[str, Dict[str, Any]]) -> str:
-        """Render a single verified claim sentence with grounded [SRC-*] and (CLM-*) attribution."""
+        """Render a single verified claim sentence with grounded [SRC-*] citations (no claim-ID clutter)."""
         text = claim.claim_text.strip().rstrip(".")
         sup = [s for s in claim.supporting_sources if s in source_map]
         cit_part = f" [{', '.join(sup)}]" if sup else ""
-        return f"{text}{cit_part} ({claim.claim_id})."
+        return f"{text}{cit_part}."
+
+    @staticmethod
+    def _summarize_question_topic(question_text: str, max_words: int = 10) -> str:
+        """Condense a sub-question prompt into a short grounded topic phrase."""
+        cleaned = re.sub(r"\([^)]*\)", "", question_text or "").strip().rstrip("?.!").strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if not cleaned:
+            return ""
+        stripped = re.sub(
+            r"^(?:"
+            r"what\s+(?:are|is|were|was)\s+(?:the\s+)?(?:major\s+|main\s+|key\s+)?"
+            r"|how\s+(?:do|does|did|can|could|should|to)\s+"
+            r"|when\s+(?:was|were|is|are|did|should|do)\s+"
+            r"|why\s+(?:do|does|is|are|did)\s+"
+            r"|in\s+what\s+scenarios\s+(?:might|could|should|would|do)\s+(?:a\s+|an\s+|the\s+)?"
+            r"|which\s+"
+            r")",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        topic = stripped or cleaned
+        topic = re.sub(
+            r"\b(?:in\s+terms\s+of|compared\s+to|for\s+their\s+application)\b",
+            "",
+            topic,
+            flags=re.IGNORECASE,
+        )
+        topic = re.sub(r"\s+", " ", topic).strip(" ,;:-")
+        words = topic.split()
+        if len(words) > max_words:
+            topic = " ".join(words[:max_words]).rstrip(" ,;:-") + "..."
+        return topic
 
     @classmethod
     def _build_deterministic_direct_answer(
@@ -1544,8 +1649,8 @@ class ReportSynthesizer:
         context: Dict[str, Any],
     ) -> str:
         """
-        Build a natural-language user-facing Direct Answer strictly from supported and
-        partially_supported claims, with inline citations and explicit unanswered caveats.
+        Build a concise, readable Direct Answer leading with supported/partially_supported
+        findings and [SRC-*] citations, plus brief topic-level caveats for unanswered gaps.
         """
         subq_meta = context["subq_meta"]
         unanswered_sq_ids = list(context.get("unanswered_sq_ids", []))
@@ -1585,43 +1690,35 @@ class ReportSynthesizer:
             )
 
         paragraphs: List[str] = []
-        has_gaps = bool(unanswered_sq_ids or unsupported_claims or contradicted_claims or failed_claims)
-
-        verified_sentences: List[str] = []
+        answer_blocks: List[str] = []
         if supported_claims:
-            sup_text = " ".join(cls._format_claim_statement(c, source_map) for c in supported_claims)
-            if has_gaps or partial_claims:
-                verified_sentences.append(
-                    f"Verified evidence supports the following part(s) of the question: {sup_text}"
-                )
-            else:
-                verified_sentences.append(f"Based on the verified evidence: {sup_text}")
+            answer_blocks.append(
+                " ".join(cls._format_claim_statement(c, source_map) for c in supported_claims)
+            )
 
         if partial_claims:
             part_text = " ".join(cls._format_claim_statement(c, source_map) for c in partial_claims)
             if supported_claims:
-                verified_sentences.append(
-                    f"Additionally, partially supported (single-source or incomplete-evaluation) evidence indicates: {part_text}"
+                answer_blocks.append(
+                    f"Partially supported evidence (single-source or incomplete evaluation) indicates: {part_text}"
                 )
             else:
-                verified_sentences.append(
-                    f"Available evidence provides only a partial answer based on partially supported findings: {part_text}"
+                answer_blocks.append(
+                    f"Available evidence provides only a partial answer (partially supported findings): {part_text}"
                 )
 
-        paragraphs.append(" ".join(verified_sentences))
+        paragraphs.append(" ".join(answer_blocks))
 
         caveats: List[str] = []
         if unanswered_sq_ids:
-            no_ev_labels = [
-                f"{sq_id} ({subq_meta[sq_id]['question_text']})"
-                if subq_meta[sq_id].get("question_text")
-                else sq_id
-                for sq_id in unanswered_sq_ids
-            ]
+            no_ev_labels: List[str] = []
+            for sq_id in unanswered_sq_ids:
+                topic = cls._summarize_question_topic(subq_meta[sq_id].get("question_text", ""))
+                no_ev_labels.append(f"{sq_id} ({topic})" if topic else sq_id)
             caveats.append(
-                "No usable evidence or claims were retrieved for "
-                + "; ".join(no_ev_labels)
-                + ", so those parts remain unanswered."
+                "No usable evidence was retrieved for "
+                + ", ".join(no_ev_labels)
+                + "."
             )
 
         if unsupported_claims or failed_claims:
@@ -1631,13 +1728,13 @@ class ReportSynthesizer:
                 by_sq.setdefault(uc.sub_question_id, []).append(uc.claim_id)
             sq_clauses: List[str] = []
             for sq_id, cids in by_sq.items():
-                q_text = subq_meta.get(sq_id, {}).get("question_text", "")
-                sq_desc = f"{sq_id} ({q_text})" if q_text else sq_id
+                topic = cls._summarize_question_topic(subq_meta.get(sq_id, {}).get("question_text", ""))
+                sq_desc = f"{sq_id} ({topic})" if topic else sq_id
                 sq_clauses.append(f"{', '.join(cids)} under {sq_desc}")
             caveats.append(
                 "Evaluated claim(s) "
                 + "; ".join(sq_clauses)
-                + " remained unsupported/unverified due to insufficient evidence and are excluded from this answer."
+                + " remained unsupported and are excluded from this answer."
             )
 
         if contradicted_claims:
@@ -1649,11 +1746,11 @@ class ReportSynthesizer:
             caveats.append(
                 "Conflicting evidence prevented resolution of "
                 + "; ".join(con_clauses)
-                + ", so no settled conclusion is stated for those points."
+                + "."
             )
 
         if caveats:
-            paragraphs.append("Unanswered or unverified parts: " + " ".join(caveats))
+            paragraphs.append("Unanswered gaps (see Unanswered Questions): " + " ".join(caveats))
 
         return "\n\n".join(paragraphs)
 
@@ -2355,6 +2452,15 @@ class ReportSynthesizer:
                         "Ensure direct_answer cites valid supporting [SRC-*] IDs ONLY for supported/partially_supported claims, "
                         "excludes unsupported assertions from factual prose, and states if no reliable answer could be established."
                     )
+                if "missing sub_question_id" in str(first_val_err):
+                    missing_ids_hint = [
+                        sq_id for sq_id in context["subq_order"] if sq_id in str(first_val_err)
+                    ] or list(context["subq_order"])
+                    remedy_bits.append(
+                        f"MISSING SUB-QUESTION KEY(S): Your previous response omitted {missing_ids_hint} from "
+                        f"sub_question_summaries. Include EVERY required key {list(context['subq_order'])} in "
+                        "sub_question_summaries with a short 1-sentence grounded summary for each."
+                    )
                 part_hint = (" " + " ".join(remedy_bits)) if remedy_bits else ""
                 retry_prompt = (
                     f"{user_prompt}\n\n"
@@ -2364,15 +2470,30 @@ class ReportSynthesizer:
                     f"claims exist).{part_hint}"
                 )
                 retry_json = _invoke_qwen(retry_prompt)
-                return self._validate_and_build_qwen_report(
-                    raw_json=retry_json,
-                    original_query=original_query,
-                    claims=coerced_claims,
-                    source_map=source_map,
-                    context=context,
-                    overall_conf=overall_conf,
-                    overall_label=overall_label,
-                )
+                try:
+                    return self._validate_and_build_qwen_report(
+                        raw_json=retry_json,
+                        original_query=original_query,
+                        claims=coerced_claims,
+                        source_map=source_map,
+                        context=context,
+                        overall_conf=overall_conf,
+                        overall_label=overall_label,
+                    )
+                except CitationGroundingError as retry_val_err:
+                    if "missing sub_question_id" in str(retry_val_err):
+                        recovered = self._try_recover_omitted_subq_summaries(
+                            raw_json=retry_json,
+                            original_query=original_query,
+                            claims=coerced_claims,
+                            source_map=source_map,
+                            context=context,
+                            overall_conf=overall_conf,
+                            overall_label=overall_label,
+                        )
+                        if recovered is not None:
+                            return recovered
+                    raise
         except (
             CitationGroundingError,
             ValidationError,

@@ -201,12 +201,15 @@ def test_mixed_rest_vs_graphql_produces_partial_answer_and_marks_unanswered_part
     assert report.overall_confidence > 0.0
     assert report.overall_confidence_label == "LOW"
 
-    # 1. Direct Answer covers only verified REST parts with citations and does NOT assert GraphQL facts
-    assert "HTTP methods like GET, POST, PUT, PATCH, and DELETE" in report.direct_answer
+    # 1. Direct Answer leads cleanly with verified REST facts + [SRC-*] citations, excludes GraphQL facts
+    assert report.direct_answer.startswith("REST APIs use HTTP methods")
     assert "SRC-001, SRC-002" in report.direct_answer
+    assert "(CLM-001)" not in report.direct_answer
+    assert "(CLM-003)" not in report.direct_answer
     assert "partially supported" in report.direct_answer.lower()
     assert "GraphQL clients request specific fields" not in report.direct_answer
     assert "GraphQL APIs require a schema" not in report.direct_answer
+    assert "What are the main differences between REST and GraphQL in terms of data fetching?" not in report.direct_answer
     assert "SUB-001" in report.direct_answer
     assert "SUB-002" in report.direct_answer
     assert "CLM-002" in report.direct_answer
@@ -575,3 +578,208 @@ def test_empty_retrieval_synchronizes_json_formatted_report_markdown_and_pdf(
     assert "could not be established because no usable sources or verified claims were retrieved" in pdf_text.lower()
     assert "Search retrieval failed (timeout)." in pdf_text
     assert "Empty research retrieval: ResearchAgent returned 0 source(s)" in pdf_text
+
+
+def test_qwen_missing_subq_id_triggers_targeted_retry_and_deterministic_recovery() -> None:
+    """
+    1) Compact prompt lists required sub_question_summaries keys cleanly.
+    2) Missing SUB-001 triggers corrective retry explicitly identifying ['SUB-001'].
+    3) If retry fixes SUB-001, synthesis completes in 'qwen' mode.
+    4) If retry still omits SUB-001 alongside grounded direct_answer + executive_summary,
+       Python deterministically fills SUB-001 from grounded claims without weakening checks.
+    """
+    query, sources, sub_qs, claims = _rest_vs_graphql_fixture()
+
+    missing_sub3_attempt1 = {
+        "direct_answer": (
+            "REST APIs use HTTP methods like GET, POST, PUT, PATCH, and DELETE [SRC-001, SRC-002] "
+            "and organize resources around separate endpoints [SRC-001]. "
+            "SUB-001 and SUB-002 returned no evidence, and CLM-002 and CLM-004 remain unsupported."
+        ),
+        "executive_summary": (
+            "CLM-003 is supported [SRC-001, SRC-002] and CLM-001 is partially supported [SRC-001]; "
+            "CLM-002 and CLM-004 remain unsupported; SUB-001 and SUB-002 remained unanswered."
+        ),
+        "sub_question_summaries": {
+            "SUB-001": "SUB-001 remained unanswered with zero retrieved claims.",
+            "SUB-002": "SUB-002 remained unanswered with zero retrieved claims.",
+        },
+    }
+    complete_attempt2 = {
+        **missing_sub3_attempt1,
+        "sub_question_summaries": {
+            "SUB-001": "SUB-001 remained unanswered with zero retrieved claims.",
+            "SUB-002": "SUB-002 remained unanswered with zero retrieved claims.",
+            "SUB-003": "CLM-003 supported [SRC-001, SRC-002]; CLM-001 partially supported [SRC-001]; CLM-002 and CLM-004 unsupported.",
+        },
+    }
+
+    # Case A: retry resolves missing SUB-003 cleanly
+    qwen_retry_ok = _SequenceQwen([missing_sub3_attempt1, complete_attempt2])
+    report_retry_ok = ReportSynthesizer(qwen_model=qwen_retry_ok, use_mock=False).synthesize(
+        query, sub_qs, claims, sources=sources
+    )
+    assert qwen_retry_ok.calls == 2
+    assert "REQUIRED KEYS IN sub_question_summaries" in qwen_retry_ok.prompts[0]
+    assert "MISSING SUB-QUESTION KEY(S)" in qwen_retry_ok.prompts[1]
+    assert "SUB-003" in qwen_retry_ok.prompts[1]
+    assert report_retry_ok.synthesis_mode == "qwen"
+    assert [r.sub_question_id for r in report_retry_ok.sub_question_reports] == ["SUB-001", "SUB-002", "SUB-003"]
+
+    # Case B: retry still omits SUB-003 while direct_answer & executive_summary pass all safety checks
+    qwen_recover = _SequenceQwen([missing_sub3_attempt1, missing_sub3_attempt1])
+    report_recovered = ReportSynthesizer(qwen_model=qwen_recover, use_mock=False).synthesize(
+        query, sub_qs, claims, sources=sources
+    )
+    assert qwen_recover.calls == 2
+    assert report_recovered.synthesis_mode == "qwen"
+    assert report_recovered.direct_answer == missing_sub3_attempt1["direct_answer"]
+    sub3 = [r for r in report_recovered.sub_question_reports if r.sub_question_id == "SUB-003"][0]
+    assert "CLM-003 [supported" in sub3.summary
+    assert "CLM-002 [unsupported" in sub3.summary
+    assert any("SUB-003" in lim and "deterministically filled" in lim for lim in report_recovered.limitations)
+    assert "CLM-003 [supported" in report_recovered.formatted_report
+
+
+def test_unsafe_or_invalid_qwen_output_refuses_recovery_and_uses_fallback() -> None:
+    """
+    When Qwen omits a key AND violates safety/grounding (missing SRC citations,
+    unsupported fact narration, extra unknown SUB-* key, or empty map), safe recovery
+    must refuse and fall back to deterministic_fallback.
+    """
+    query, sources, sub_qs, claims = _rest_vs_graphql_fixture()
+
+    # Case 1: omits SUB-003 AND direct_answer narrates unsupported CLM-002 as fact without citations
+    unsafe_missing = {
+        "direct_answer": "GraphQL clients request specific fields through the GraphQL schema defined by operations.",
+        "executive_summary": "CLM-003 supported; CLM-001 partially supported; CLM-002 and CLM-004 unsupported.",
+        "sub_question_summaries": {
+            "SUB-001": "SUB-001 remained unanswered.",
+            "SUB-002": "SUB-002 remained unanswered.",
+        },
+    }
+    report_unsafe = ReportSynthesizer(
+        qwen_model=_SequenceQwen([unsafe_missing, unsafe_missing]), use_mock=False
+    ).synthesize(query, sub_qs, claims, sources=sources)
+    assert report_unsafe.synthesis_mode == "deterministic_fallback"
+    assert "GraphQL clients request specific fields" not in report_unsafe.direct_answer
+
+    # Case 2: empty sub_question_summaries {} cannot trigger recovery
+    empty_map_payload = {
+        "direct_answer": "REST uses HTTP methods [SRC-001, SRC-002].",
+        "executive_summary": "CLM-003 supported; CLM-001 partially supported; CLM-002 and CLM-004 unsupported.",
+        "sub_question_summaries": {},
+    }
+    report_empty = ReportSynthesizer(
+        qwen_model=_SequenceQwen([empty_map_payload, empty_map_payload]), use_mock=False
+    ).synthesize(query, sub_qs, claims, sources=sources)
+    assert report_empty.synthesis_mode == "deterministic_fallback"
+
+    # Case 3: unknown key SUB-999 cannot trigger recovery
+    unknown_key_payload = {
+        "direct_answer": "REST uses HTTP methods [SRC-001, SRC-002].",
+        "executive_summary": "CLM-003 supported; CLM-001 partially supported; CLM-002 and CLM-004 unsupported.",
+        "sub_question_summaries": {
+            "SUB-001": "SUB-001 remained unanswered.",
+            "SUB-999": "Hallucinated sub-question.",
+        },
+    }
+    report_unknown = ReportSynthesizer(
+        qwen_model=_SequenceQwen([unknown_key_payload, unknown_key_payload]), use_mock=False
+    ).synthesize(query, sub_qs, claims, sources=sources)
+    assert report_unknown.synthesis_mode == "deterministic_fallback"
+    assert "SUB-999" not in report_unknown.direct_answer
+    assert [r.sub_question_id for r in report_unknown.sub_question_reports] == ["SUB-001", "SUB-002", "SUB-003"]
+    assert any("CitationGroundingError" in lim and "SUB-999" in lim for lim in report_unknown.limitations)
+
+
+def test_concise_direct_answer_leads_with_findings_and_distinguishes_partial_and_unanswered() -> None:
+    """
+    Reproduce run_20261206_065549_81d2e0 structure and verify Direct Answer:
+    - leads directly with supported finding + [SRC-*] citation (no boilerplate / CLM-* clutter),
+    - clearly marks partially supported findings,
+    - summarizes unanswered SUB-002..SUB-004 concisely by ID + short topic,
+    - never fabricates developer recommendations.
+    """
+    sources = [
+        {
+            "source_id": "SRC-001",
+            "url": "https://www.geeksforgeeks.org/graphql/graphql-vs-rest-which-is-better-for-apis/",
+            "domain": "geeksforgeeks.org",
+            "title": "REST vs GraphQL",
+            "raw_text": "REST organizes endpoints around resources.",
+            "published_date": "2024-01-08",
+            "is_independent": True,
+        },
+        {
+            "source_id": "SRC-002",
+            "url": "https://aws.amazon.com/compare/the-difference-between-graphql-and-rest/",
+            "domain": "aws.amazon.com",
+            "title": "GraphQL vs REST API - AWS",
+            "raw_text": "REST organizes API access around resources.",
+            "published_date": "2026-11-17",
+            "is_independent": True,
+        },
+        {
+            "source_id": "SRC-901",
+            "url": "https://www.pilecode.com/en/blog/graphql-vs-rest-api-guide",
+            "domain": "pilecode.com",
+            "title": "GraphQL vs REST",
+            "raw_text": "GraphQL operations use schemas.",
+            "published_date": "2026-06-03",
+            "is_independent": True,
+        },
+    ]
+    src_map = {s["source_id"]: s for s in sources}
+    sub_qs = [
+        {"sub_question_id": "SUB-001", "question_text": "What are the key differences between RESTful and GraphQL API designs?"},
+        {"sub_question_id": "SUB-002", "question_text": "How do REST APIs compare to GraphQL in terms of scalability and performance?"},
+        {"sub_question_id": "SUB-003", "question_text": "In what scenarios might a developer choose to use a REST API over GraphQL?"},
+        {"sub_question_id": "SUB-004", "question_text": "What are the advantages of using GraphQL for data fetching compared to REST APIs?"},
+    ]
+    claims = [
+        _make_claim(
+            "CLM-001",
+            "SUB-001",
+            "REST organizes API access around resources, such as /users and /products/1.",
+            "supported",
+            supporting_sources=["SRC-001", "SRC-002"],
+            source_meta=src_map,
+        ),
+        _make_claim(
+            "CLM-002",
+            "SUB-001",
+            "GraphQL clients request fields through operations defined by the GraphQL schema.",
+            "partially_supported",
+            supporting_sources=["SRC-901"],
+            source_meta=src_map,
+        ),
+        _make_claim(
+            "CLM-003",
+            "SUB-001",
+            "GraphQL is an API query language defining remote request specifications.",
+            "unsupported",
+            unrelated_sources=["SRC-001"],
+            source_meta=src_map,
+        ),
+    ]
+
+    report = ReportSynthesizer(use_mock=True).synthesize(
+        "What are the major differences between REST APIs and GraphQL, and when should developers use each?",
+        sub_qs,
+        claims,
+        sources=sources,
+    )
+
+    da = report.direct_answer
+    assert da.startswith("REST organizes API access around resources, such as /users and /products/1 [SRC-001, SRC-002].")
+    assert "(CLM-001)" not in da
+    assert "(CLM-002)" not in da
+    assert "Partially supported evidence" in da
+    assert "[SRC-901]" in da
+    assert "remote request specifications" not in da
+    assert "How do REST APIs compare to GraphQL in terms of scalability and performance?" not in da
+    assert "In what scenarios might a developer choose to use a REST API over GraphQL?" not in da
+    assert "SUB-002 (" in da
+    assert "SUB-003 (" in da
+    assert "SUB-004 (" in da
