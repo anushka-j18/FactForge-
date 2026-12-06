@@ -288,8 +288,32 @@ class UnresolvedClaimEntry(BaseModel):
     evaluation_error_count: int = Field(default=0, ge=0)
 
 
+class VerifiedFindingEntry(BaseModel):
+    claim_id: str = Field(min_length=1)
+    sub_question_id: str = Field(min_length=1)
+    question_text: str = ""
+    claim_text: str
+    effective_status: Literal["supported", "partially_supported"]
+    confidence_score: float = Field(ge=0.0, le=1.0)
+    confidence_label: Literal["HIGH", "MEDIUM", "LOW"]
+    supporting_source_ids: List[str] = Field(default_factory=list)
+    supporting_citations: List[str] = Field(default_factory=list)
+
+
+class UnansweredQuestionEntry(BaseModel):
+    sub_question_id: str = Field(min_length=1)
+    question_text: str = ""
+    category: Literal["no_evidence_retrieved", "insufficient_evidence"]
+    overall_status: str
+    reason: str
+    unsupported_claim_ids: List[str] = Field(default_factory=list)
+    contradicted_claim_ids: List[str] = Field(default_factory=list)
+    failed_claim_ids: List[str] = Field(default_factory=list)
+
+
 class SynthesizedReport(BaseModel):
     original_query: str
+    direct_answer: str = ""
     executive_summary: str
     overall_confidence: float = Field(ge=0.0, le=1.0)
     overall_confidence_label: Literal["HIGH", "MEDIUM", "LOW"]
@@ -299,6 +323,8 @@ class SynthesizedReport(BaseModel):
     synthesis_mode: Literal["qwen", "deterministic_fallback", "mock"]
     limitations: List[str] = Field(default_factory=list)
     overall_verification_outcome: Dict[str, Any] = Field(default_factory=dict)
+    verified_findings: List[VerifiedFindingEntry] = Field(default_factory=list)
+    unanswered_questions: List[UnansweredQuestionEntry] = Field(default_factory=list)
     key_findings: List[str] = Field(default_factory=list)
     claim_evidence: List[ClaimEvidenceEntry] = Field(default_factory=list)
     source_citations: List[SourceCitationEntry] = Field(default_factory=list)

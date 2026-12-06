@@ -16,7 +16,9 @@ from .schemas import (
     SourceCitationEntry,
     SubQuestionReport,
     SynthesizedReport,
+    UnansweredQuestionEntry,
     UnresolvedClaimEntry,
+    VerifiedFindingEntry,
 )
 
 
@@ -36,7 +38,8 @@ STRICT RULES:
 5. Only mention contradictions or conflicting sources when contradicted > 0.
 6. Do NOT cite unrelated or unavailable source IDs.
 7. Do NOT hide unresolved claims, unresolved conflicts, evaluation errors, or evidence limitations. Only describe verdict categories (supported, partially_supported, contradicted, unsupported, failed) with count > 0. When partially_supported > 0, `executive_summary` MUST explicitly acknowledge the partially supported finding(s). Mixed outcomes must explicitly distinguish supported/partially supported findings from unsupported claims and unanswered sub-questions.
-8. Return ONLY a valid JSON object matching the requested narrative schema (supporting citations, conflicts, and limitations will be assembled deterministically).
+8. For `direct_answer`: answer the user's original question in clear, natural language using ONLY `supported` and `partially_supported` claims with inline source citations (`[SRC-...]`), clearly noting any unanswered or unsupported parts. Never narrate `unsupported`, `contradicted`, or `failed` claims as established facts, never invent missing facts, and if `supported == 0` and `partially_supported == 0` (or 0 usable claims exist), explicitly state that a reliable answer could not be established.
+9. Return ONLY a valid JSON object matching the requested narrative schema (supporting citations, verified findings, unanswered breakdowns, conflicts, and limitations will be assembled deterministically).
 """
 
 
@@ -121,6 +124,28 @@ class ReportSynthesizer:
     )
     _ASSERTIVE_FACT_VERB_RE = re.compile(
         r"\b(?:is|are|was|were|introduces|introduced|adds|added|includes|included|supports|supported|provides|provided|announced|released)\b",
+        flags=re.IGNORECASE,
+    )
+    _UNVERIFIED_OR_CONFLICT_ACK_RE = re.compile(
+        _UNSUPPORTED_ACK_RE.pattern
+        + r"|\b(?:contradict(?:ed|ing|ory|ion|ions)?|conflict(?:s|ing|ed)?|disagree(?:s|d|ment)?|failed\s+verification)\b",
+        flags=re.IGNORECASE,
+    )
+    _DIRECT_ANSWER_UNVERIFIED_ACK_RE = re.compile(
+        r"\b(?:"
+        r"unsupported"
+        r"|unverified"
+        r"|uncorroborated"
+        r"|insufficient\s+(?:corroborating\s+|supporting\s+)?evidence"
+        r"|could\s+not\s+be\s+(?:established|verified|confirmed|supported|answered)"
+        r"|cannot\s+be\s+(?:established|verified|confirmed|supported|answered)"
+        r"|no\s+reliable\s+answer"
+        r"|no\s+(?:usable\s+|verified\s+|supporting\s+)?(?:evidence|claims|findings)"
+        r"|not\s+(?:independently\s+)?(?:verified|supported|confirmed|established)"
+        r"|unanswered"
+        r"|contradict(?:ed|ing|ory|ion|ions)?"
+        r"|failed"
+        r")\b",
         flags=re.IGNORECASE,
     )
     _SYNTH_GENERIC_TOKENS = frozenset({"claim", "claims", "fact", "facts", "evidence", "source", "sources"})
@@ -602,23 +627,45 @@ class ReportSynthesizer:
                     f"Concise 1-2 sentence grounded summary for {sq_id} using ONLY its verified claims/sources, noting any unsupported claims."
                 )
 
-        if sup_count == 0 and part_count == 0 and unsup_count > 0:
+        if sup_count == 0 and part_count == 0:
+            direct_answer_hint = (
+                "Explicitly state that a reliable answer to the original query could not be established because "
+                "all evaluated claims remain unsupported/unverified or no usable evidence was retrieved (do NOT state unsupported claim assertions as facts)."
+            )
             exec_schema_hint = (
                 f"Concise 2-3 sentence summary explicitly stating that all {unsup_count} evaluated claim(s) remain unsupported/unverified "
                 "with no verified facts established, plus any unanswered sub-questions and limitations (do NOT present claim text as fact)."
+                if unsup_count > 0
+                else "Concise 2-3 sentence summary explicitly stating that no verified claims were established and noting unanswered sub-questions and limitations."
             )
-        elif part_count > 0:
-            exec_schema_hint = (
-                f"Concise 2-4 sentence summary explicitly using the words 'partially supported' to describe the "
-                f"{part_count} partially supported finding(s), clearly distinguishing any unsupported/unanswered items, verdict counts, and confidence."
+        elif part_count > 0 or unsup_count > 0 or con_count > 0 or has_unanswered:
+            direct_answer_hint = (
+                "Clear, natural-language partial answer to ORIGINAL QUERY constructed strictly from ONLY supported and partially_supported claims "
+                "with inline source citations (e.g. [SRC-001]), qualifying partially supported findings, and explicitly noting which parts remain "
+                "unanswered or unsupported without presenting unsupported/contradicted claims as facts."
             )
+            if part_count > 0:
+                exec_schema_hint = (
+                    f"Concise 2-4 sentence summary explicitly using the words 'partially supported' to describe the "
+                    f"{part_count} partially supported finding(s), clearly distinguishing any unsupported/unanswered items, verdict counts, and confidence."
+                )
+            else:
+                exec_schema_hint = (
+                    "Concise 2-4 sentence summary accurately stating supported findings separately from any unsupported/unanswered items, "
+                    "non-zero verdict counts, heuristic confidence score, and limitations."
+                )
         else:
+            direct_answer_hint = (
+                "Clear, natural-language direct answer to ORIGINAL QUERY constructed strictly from the verified supported claims "
+                "with inline supporting source citations (e.g. [SRC-001])."
+            )
             exec_schema_hint = (
                 "Concise 2-4 sentence summary accurately stating supported findings separately from any unsupported/unanswered items, "
                 "non-zero verdict counts, heuristic confidence score, and limitations."
             )
         schema_example = json.dumps(
             {
+                "direct_answer": direct_answer_hint,
                 "executive_summary": exec_schema_hint,
                 "sub_question_summaries": narrative_subq_schema,
             },
@@ -676,28 +723,32 @@ class ReportSynthesizer:
 
     @classmethod
     def _find_unqualified_unsupported_sentence(
-        cls, exec_summary: str, context: Dict[str, Any]
+        cls,
+        text: str,
+        context: Dict[str, Any],
+        statuses: Tuple[str, ...] = ("unsupported",),
     ) -> Optional[str]:
         """
-        Return the ID of an unsupported claim if an executive_summary sentence narrates it as an
-        established fact without qualifying it as unsupported/unverified and without backing by
-        an independently supported or partially_supported claim.
+        Return the ID of an unverified claim (matching `statuses`) if a sentence in `text`
+        narrates it as an established fact without qualifying it as unverified/conflicted and
+        without backing by an independently supported or partially_supported claim.
         """
-        unsupported_claims: List[OrchestratedClaimResult] = []
+        target_claims: List[OrchestratedClaimResult] = []
         verified_claims: List[OrchestratedClaimResult] = []
         verified_tokens: Set[str] = set()
+        target_status_set = set(statuses)
 
         for meta in context["subq_meta"].values():
             for claim in meta.get("claims", []):
-                if claim.effective_status == "unsupported":
-                    unsupported_claims.append(claim)
+                if claim.effective_status in target_status_set:
+                    target_claims.append(claim)
                 elif claim.effective_status in ("supported", "partially_supported"):
                     verified_claims.append(claim)
                     verified_tokens |= (
                         extract_meaningful_tokens(claim.claim_text) - cls._SYNTH_GENERIC_TOKENS
                     )
 
-        if not unsupported_claims:
+        if not target_claims:
             return None
 
         verified_claim_token_sets = [
@@ -708,18 +759,23 @@ class ReportSynthesizer:
             s.strip()
             for s in re.split(
                 r"(?<=[.!?;])\s+|\n+|,\s+(?:while|whereas|but|however)\s+|\s+(?:while|whereas)\s+",
-                (exec_summary or "").strip(),
+                (text or "").strip(),
                 flags=re.IGNORECASE,
             )
             if s.strip()
         ]
+        ack_pattern = (
+            cls._UNSUPPORTED_ACK_RE
+            if target_status_set == {"unsupported"}
+            else cls._UNVERIFIED_OR_CONFLICT_ACK_RE
+        )
         for sent in sentences:
-            if cls._UNSUPPORTED_ACK_RE.search(sent):
+            if ack_pattern.search(sent):
                 continue
             if not cls._ASSERTIVE_FACT_VERB_RE.search(sent):
                 continue
             sent_tokens = extract_meaningful_tokens(sent) - cls._SYNTH_GENERIC_TOKENS
-            for uc in unsupported_claims:
+            for uc in target_claims:
                 if uc.claim_id in sent:
                     return uc.claim_id
                 u_tokens = extract_meaningful_tokens(uc.claim_text) - cls._SYNTH_GENERIC_TOKENS
@@ -800,6 +856,7 @@ class ReportSynthesizer:
         qwen_conflicts: List[str],
         qwen_limits: List[str],
         context: Dict[str, Any],
+        direct_answer: Optional[str] = None,
     ) -> None:
         """Reject Qwen synthesis outputs that semantically contradict actual verified outcomes."""
         status_counts: Dict[str, int] = context["status_counts"]
@@ -937,6 +994,96 @@ class ReportSynthesizer:
                         f"Sub-question '{r.sub_question_id}' summary falsely claimed no verified claims exist despite non-empty claims."
                     )
 
+        if direct_answer is not None:
+            self._validate_direct_answer_consistency(
+                direct_answer=direct_answer,
+                supported_count=supported_count,
+                partially_supported_count=partially_supported_count,
+                has_conflicts=has_conflicts,
+                context=context,
+            )
+
+    def _validate_direct_answer_consistency(
+        self,
+        *,
+        direct_answer: str,
+        supported_count: int,
+        partially_supported_count: int,
+        has_conflicts: bool,
+        context: Dict[str, Any],
+    ) -> None:
+        """Ensure Qwen-authored direct_answer is citation-grounded and never narrates unverified facts."""
+        if not has_conflicts and self._has_affirmative_contradiction_mention(direct_answer):
+            raise CitationGroundingError(
+                "Model direct_answer reported contradictions/conflicts despite 0 contradicted claims."
+            )
+
+        unanswered_sq_ids = list(context.get("unanswered_sq_ids", []))
+        if unanswered_sq_ids:
+            bad_sq = self._find_unverified_no_claims_confirmation(direct_answer, context)
+            if bad_sq is not None:
+                raise CitationGroundingError(
+                    f"Model direct_answer asserted official announcement or confirmation for unanswered sub-question '{bad_sq}'."
+                )
+
+        if (supported_count + partially_supported_count) == 0:
+            if not self._DIRECT_ANSWER_UNVERIFIED_ACK_RE.search(direct_answer):
+                raise CitationGroundingError(
+                    "Model direct_answer failed to acknowledge that a reliable answer could not be established when no claims are supported or partially supported."
+                )
+            if self._BLANKET_ALL_SUPPORTED_RE.search(direct_answer):
+                raise CitationGroundingError(
+                    "Model direct_answer overstated support when no supported or partially supported claims exist."
+                )
+            if self._has_unnegated_term(direct_answer, self._UNVERIFIED_CONFIRMATION_RE.pattern):
+                raise CitationGroundingError(
+                    "Model direct_answer asserted confirmed or officially announced facts without verified support."
+                )
+            unqualified_id = self._find_unqualified_unsupported_sentence(
+                direct_answer,
+                context,
+                statuses=("unsupported", "contradicted", "failed"),
+            )
+            if unqualified_id is not None:
+                raise CitationGroundingError(
+                    f"Model direct_answer presented unverified claim '{unqualified_id}' as an established fact."
+                )
+            return
+
+        if self._NO_CLAIMS_ASSERTION_RE.search(direct_answer):
+            raise CitationGroundingError(
+                "Model direct_answer falsely claimed no verified claims exist when valid claims are present."
+            )
+        if self._NO_SUPPORT_ASSERTION_RE.search(direct_answer):
+            raise CitationGroundingError(
+                "Model direct_answer denied support despite supported or partially_supported claims existing."
+            )
+        valid_sup_ids = set(context.get("all_valid_sup", []))
+        cited_in_answer = set(self._SOURCE_ID_PATTERN.findall(direct_answer))
+        if valid_sup_ids and not (cited_in_answer & valid_sup_ids):
+            raise CitationGroundingError(
+                "Model direct_answer must attach at least one valid supporting source citation (SRC-*)."
+            )
+        if partially_supported_count > 0 and supported_count == 0 and self._BLANKET_ALL_SUPPORTED_RE.search(
+            direct_answer
+        ):
+            raise CitationGroundingError(
+                "Model direct_answer overstated complete support when only partially supported findings exist."
+            )
+        if not context["all_claims_resolved"] and self._BLANKET_ALL_SUPPORTED_RE.search(direct_answer):
+            raise CitationGroundingError(
+                "Model direct_answer overstated complete resolution despite unresolved or unanswered items."
+            )
+        unqualified_id = self._find_unqualified_unsupported_sentence(
+            direct_answer,
+            context,
+            statuses=("unsupported", "contradicted", "failed"),
+        )
+        if unqualified_id is not None:
+            raise CitationGroundingError(
+                f"Model direct_answer presented unverified claim '{unqualified_id}' as an established fact without qualification."
+            )
+
     def _validate_text_id_references(
         self,
         text: str,
@@ -983,6 +1130,22 @@ class ReportSynthesizer:
         valid_claim_set = set(context["valid_claim_ids"])
         valid_subq_set = set(context["subq_order"])
         valid_map_sources = set(source_map.keys())
+
+        validated_direct_answer: Optional[str] = None
+        if "direct_answer" in raw_json and raw_json["direct_answer"] is not None:
+            raw_direct = raw_json["direct_answer"]
+            if not isinstance(raw_direct, str) or not raw_direct.strip():
+                raise CitationGroundingError(
+                    "Model synthesis 'direct_answer' must be a non-empty string when provided."
+                )
+            validated_direct_answer = raw_direct.strip()
+            self._validate_text_id_references(
+                validated_direct_answer,
+                location="Direct answer",
+                valid_source_ids=valid_all_set,
+                valid_claim_ids=valid_claim_set,
+                valid_subq_ids=valid_subq_set,
+            )
 
         self._validate_text_id_references(
             exec_summary,
@@ -1047,9 +1210,11 @@ class ReportSynthesizer:
                 qwen_conflicts=merged_conflicts,
                 qwen_limits=merged_limits,
                 context=context,
+                direct_answer=validated_direct_answer,
             )
             return self._finalize_report(
                 original_query=original_query,
+                direct_answer=validated_direct_answer,
                 executive_summary=exec_summary.strip(),
                 sub_reports=built_sub_reports,
                 unresolved_conflicts=merged_conflicts,
@@ -1235,10 +1400,12 @@ class ReportSynthesizer:
             qwen_conflicts=qwen_conflicts,
             qwen_limits=qwen_limits,
             context=context,
+            direct_answer=validated_direct_answer,
         )
 
         return self._finalize_report(
             original_query=original_query,
+            direct_answer=validated_direct_answer,
             executive_summary=exec_summary.strip(),
             sub_reports=built_sub_reports,
             unresolved_conflicts=merged_conflicts,
@@ -1345,6 +1512,7 @@ class ReportSynthesizer:
 
         return self._finalize_report(
             original_query=original_query,
+            direct_answer=None,
             executive_summary=exec_summary,
             sub_reports=sub_reports,
             unresolved_conflicts=list(context["conflicts"]),
@@ -1358,10 +1526,251 @@ class ReportSynthesizer:
             synthesis_mode=synthesis_mode,
         )
 
+    @staticmethod
+    def _format_claim_statement(claim: OrchestratedClaimResult, source_map: Dict[str, Dict[str, Any]]) -> str:
+        """Render a single verified claim sentence with grounded [SRC-*] and (CLM-*) attribution."""
+        text = claim.claim_text.strip().rstrip(".")
+        sup = [s for s in claim.supporting_sources if s in source_map]
+        cit_part = f" [{', '.join(sup)}]" if sup else ""
+        return f"{text}{cit_part} ({claim.claim_id})."
+
+    @classmethod
+    def _build_deterministic_direct_answer(
+        cls,
+        *,
+        original_query: str,
+        claims: List[OrchestratedClaimResult],
+        source_map: Dict[str, Dict[str, Any]],
+        context: Dict[str, Any],
+    ) -> str:
+        """
+        Build a natural-language user-facing Direct Answer strictly from supported and
+        partially_supported claims, with inline citations and explicit unanswered caveats.
+        """
+        subq_meta = context["subq_meta"]
+        unanswered_sq_ids = list(context.get("unanswered_sq_ids", []))
+        supported_claims = [c for c in claims if c.effective_status == "supported"]
+        partial_claims = [c for c in claims if c.effective_status == "partially_supported"]
+        unsupported_claims = [c for c in claims if c.effective_status == "unsupported"]
+        contradicted_claims = [c for c in claims if c.effective_status == "contradicted"]
+        failed_claims = [c for c in claims if c.effective_status == "failed"]
+
+        if not supported_claims and not partial_claims:
+            if not claims:
+                return (
+                    f"A reliable answer to '{original_query}' could not be established because "
+                    "no usable sources or verified claims were retrieved."
+                )
+            gap_bits: List[str] = []
+            if unsupported_claims:
+                gap_bits.append(
+                    f"{len(unsupported_claims)} evaluated claim(s) lacked sufficient corroborating evidence (unsupported)"
+                )
+            if contradicted_claims:
+                gap_bits.append(
+                    f"{len(contradicted_claims)} claim(s) had contradicting evidence"
+                )
+            if failed_claims:
+                gap_bits.append(
+                    f"{len(failed_claims)} claim(s) failed verification"
+                )
+            if unanswered_sq_ids:
+                gap_bits.append(
+                    f"{len(unanswered_sq_ids)} sub-question(s) ({', '.join(unanswered_sq_ids)}) retrieved no claims"
+                )
+            reason_clause = "; ".join(gap_bits) if gap_bits else "no verified evidence was established"
+            return (
+                f"A reliable answer to '{original_query}' could not be established from the retrieved evidence: "
+                f"{reason_clause}. Because no claims were supported or partially supported, no factual answer can be stated."
+            )
+
+        paragraphs: List[str] = []
+        has_gaps = bool(unanswered_sq_ids or unsupported_claims or contradicted_claims or failed_claims)
+
+        verified_sentences: List[str] = []
+        if supported_claims:
+            sup_text = " ".join(cls._format_claim_statement(c, source_map) for c in supported_claims)
+            if has_gaps or partial_claims:
+                verified_sentences.append(
+                    f"Verified evidence supports the following part(s) of the question: {sup_text}"
+                )
+            else:
+                verified_sentences.append(f"Based on the verified evidence: {sup_text}")
+
+        if partial_claims:
+            part_text = " ".join(cls._format_claim_statement(c, source_map) for c in partial_claims)
+            if supported_claims:
+                verified_sentences.append(
+                    f"Additionally, partially supported (single-source or incomplete-evaluation) evidence indicates: {part_text}"
+                )
+            else:
+                verified_sentences.append(
+                    f"Available evidence provides only a partial answer based on partially supported findings: {part_text}"
+                )
+
+        paragraphs.append(" ".join(verified_sentences))
+
+        caveats: List[str] = []
+        if unanswered_sq_ids:
+            no_ev_labels = [
+                f"{sq_id} ({subq_meta[sq_id]['question_text']})"
+                if subq_meta[sq_id].get("question_text")
+                else sq_id
+                for sq_id in unanswered_sq_ids
+            ]
+            caveats.append(
+                "No usable evidence or claims were retrieved for "
+                + "; ".join(no_ev_labels)
+                + ", so those parts remain unanswered."
+            )
+
+        if unsupported_claims or failed_claims:
+            unverified = unsupported_claims + failed_claims
+            by_sq: Dict[str, List[str]] = {}
+            for uc in unverified:
+                by_sq.setdefault(uc.sub_question_id, []).append(uc.claim_id)
+            sq_clauses: List[str] = []
+            for sq_id, cids in by_sq.items():
+                q_text = subq_meta.get(sq_id, {}).get("question_text", "")
+                sq_desc = f"{sq_id} ({q_text})" if q_text else sq_id
+                sq_clauses.append(f"{', '.join(cids)} under {sq_desc}")
+            caveats.append(
+                "Evaluated claim(s) "
+                + "; ".join(sq_clauses)
+                + " remained unsupported/unverified due to insufficient evidence and are excluded from this answer."
+            )
+
+        if contradicted_claims:
+            con_clauses: List[str] = []
+            for cc in contradicted_claims:
+                sup_c = [s for s in cc.supporting_sources if s in source_map]
+                con_c = [s for s in cc.contradicting_sources if s in source_map]
+                con_clauses.append(f"{cc.claim_id} (supporting={sup_c}, contradicting={con_c})")
+            caveats.append(
+                "Conflicting evidence prevented resolution of "
+                + "; ".join(con_clauses)
+                + ", so no settled conclusion is stated for those points."
+            )
+
+        if caveats:
+            paragraphs.append("Unanswered or unverified parts: " + " ".join(caveats))
+
+        return "\n\n".join(paragraphs)
+
+    @staticmethod
+    def _build_verified_findings(
+        claims: List[OrchestratedClaimResult],
+        source_map: Dict[str, Dict[str, Any]],
+        context: Dict[str, Any],
+    ) -> List[VerifiedFindingEntry]:
+        """Build structured Verified Findings solely from supported and partially_supported claims."""
+        subq_meta = context["subq_meta"]
+        entries: List[VerifiedFindingEntry] = []
+        for c in claims:
+            if c.effective_status not in ("supported", "partially_supported"):
+                continue
+            sup = [s for s in c.supporting_sources if s in source_map]
+            cit_labels: List[str] = []
+            for sid in sup:
+                meta = source_map.get(sid, {})
+                title = str(meta.get("title") or meta.get("domain") or sid)
+                url = str(meta.get("url") or "")
+                cit_labels.append(f"{sid}: {title}" + (f" ({url})" if url else ""))
+            entries.append(
+                VerifiedFindingEntry(
+                    claim_id=c.claim_id,
+                    sub_question_id=c.sub_question_id,
+                    question_text=str(subq_meta.get(c.sub_question_id, {}).get("question_text", "")),
+                    claim_text=c.claim_text,
+                    effective_status=c.effective_status,
+                    confidence_score=c.confidence.score,
+                    confidence_label=c.confidence.label,
+                    supporting_source_ids=sup,
+                    supporting_citations=cit_labels,
+                )
+            )
+        return entries
+
+    @staticmethod
+    def _build_unanswered_questions(
+        sub_reports: List[SubQuestionReport],
+        context: Dict[str, Any],
+    ) -> List[UnansweredQuestionEntry]:
+        """
+        Distinguish sub-questions with zero retrieved claims/evidence (`no_claims`) from
+        sub-questions/parts where evaluated claims had insufficient or conflicting evidence.
+        """
+        subq_meta = context["subq_meta"]
+        entries: List[UnansweredQuestionEntry] = []
+        for r in sub_reports:
+            sq_id = r.sub_question_id
+            sq_claims: List[OrchestratedClaimResult] = subq_meta.get(sq_id, {}).get("claims", [])
+            unsup_ids = [c.claim_id for c in sq_claims if c.effective_status == "unsupported"]
+            con_ids = [c.claim_id for c in sq_claims if c.effective_status == "contradicted"]
+            fail_ids = [c.claim_id for c in sq_claims if c.effective_status == "failed"]
+
+            if r.overall_status == "no_claims":
+                entries.append(
+                    UnansweredQuestionEntry(
+                        sub_question_id=sq_id,
+                        question_text=r.question_text,
+                        category="no_evidence_retrieved",
+                        overall_status=r.overall_status,
+                        reason="No usable sources or extractable claims were retrieved for this sub-question.",
+                    )
+                )
+                continue
+
+            if not (unsup_ids or con_ids or fail_ids):
+                continue
+
+            reason_bits: List[str] = []
+            if r.overall_status == "partially_supported":
+                verified_ids = [
+                    c.claim_id
+                    for c in sq_claims
+                    if c.effective_status in ("supported", "partially_supported")
+                ]
+                reason_bits.append(
+                    f"Only partially answered (verified={verified_ids}); remaining evaluated claim(s) could not be confirmed"
+                )
+            else:
+                reason_bits.append(
+                    "Claims were retrieved and evaluated, but none were established with sufficient supporting evidence"
+                )
+            if unsup_ids:
+                reason_bits.append(f"unsupported claims={unsup_ids} (no supporting citations verified)")
+            if con_ids:
+                reason_bits.append(f"contradicted claims={con_ids} (conflicting sources)")
+            if fail_ids:
+                reason_bits.append(f"failed claims={fail_ids}")
+            exhausted = [
+                f"{c.claim_id}:{c.exhaustion_reason.value}"
+                for c in sq_claims
+                if c.exhaustion_reason is not None
+            ]
+            if exhausted:
+                reason_bits.append(f"retry_exhausted={exhausted}")
+
+            entries.append(
+                UnansweredQuestionEntry(
+                    sub_question_id=sq_id,
+                    question_text=r.question_text,
+                    category="insufficient_evidence",
+                    overall_status=r.overall_status,
+                    reason="; ".join(reason_bits) + ".",
+                    unsupported_claim_ids=unsup_ids,
+                    contradicted_claim_ids=con_ids,
+                    failed_claim_ids=fail_ids,
+                )
+            )
+        return entries
+
     def _finalize_report(
         self,
         *,
         original_query: str,
+        direct_answer: Optional[str] = None,
         executive_summary: str,
         sub_reports: List[SubQuestionReport],
         unresolved_conflicts: List[str],
@@ -1489,6 +1898,19 @@ class ReportSynthesizer:
                 )
             )
 
+        resolved_direct_answer = (
+            direct_answer.strip()
+            if isinstance(direct_answer, str) and direct_answer.strip()
+            else self._build_deterministic_direct_answer(
+                original_query=original_query,
+                claims=claims,
+                source_map=source_map,
+                context=context,
+            )
+        )
+        verified_findings = self._build_verified_findings(claims, source_map, context)
+        unanswered_questions = self._build_unanswered_questions(sub_reports, context)
+
         # Confidence Assessment
         basis_counts: Dict[str, int] = {
             "measured": 0,
@@ -1510,6 +1932,10 @@ class ReportSynthesizer:
                 for r in sub_reports
             },
             "basis_counts": basis_counts,
+            "heuristic_disclaimer": (
+                "Confidence scores reflect structured evidence heuristics (agreement, domain diversity, "
+                "domain authority heuristic, recency, retrieval signal), not probabilities of factual correctness."
+            ),
             "assessment_text": (
                 f"Overall heuristic confidence is {overall_conf:.2f} ({overall_label}) across {len(claims)} claim(s). "
                 f"Confidence basis breakdown: measured={basis_counts['measured']}, "
@@ -1555,9 +1981,12 @@ class ReportSynthesizer:
 
         formatted_report = self._render_markdown_report(
             original_query=original_query,
+            direct_answer=resolved_direct_answer,
             executive_summary=executive_summary,
             overall_verification_outcome=overall_verification_outcome,
             sub_reports=sub_reports,
+            verified_findings=verified_findings,
+            unanswered_questions=unanswered_questions,
             key_findings=key_findings,
             claim_evidence=claim_evidence,
             source_citations=source_citations,
@@ -1570,6 +1999,7 @@ class ReportSynthesizer:
         return SynthesizedReport.model_validate(
             {
                 "original_query": original_query,
+                "direct_answer": resolved_direct_answer,
                 "executive_summary": executive_summary,
                 "overall_confidence": overall_conf,
                 "overall_confidence_label": overall_label,
@@ -1579,6 +2009,8 @@ class ReportSynthesizer:
                 "synthesis_mode": synthesis_mode,
                 "limitations": limitations,
                 "overall_verification_outcome": overall_verification_outcome,
+                "verified_findings": [vf.model_dump() for vf in verified_findings],
+                "unanswered_questions": [uq.model_dump() for uq in unanswered_questions],
                 "key_findings": key_findings,
                 "claim_evidence": [e.model_dump() for e in claim_evidence],
                 "source_citations": [s.model_dump() for s in source_citations],
@@ -1592,9 +2024,12 @@ class ReportSynthesizer:
     def _render_markdown_report(
         *,
         original_query: str,
+        direct_answer: str,
         executive_summary: str,
         overall_verification_outcome: Dict[str, Any],
         sub_reports: List[SubQuestionReport],
+        verified_findings: List[VerifiedFindingEntry],
+        unanswered_questions: List[UnansweredQuestionEntry],
         key_findings: List[str],
         claim_evidence: List[ClaimEvidenceEntry],
         source_citations: List[SourceCitationEntry],
@@ -1607,17 +2042,84 @@ class ReportSynthesizer:
             f"# FactForge Verification Report",
             f"**Query:** {original_query}",
             "",
-            "## Executive Summary",
-            executive_summary,
+            "## Direct Answer",
+            direct_answer,
             "",
-            "## Overall Verification Outcome",
-            f"- **Resolution Status:** {overall_verification_outcome['resolution_status']}",
-            f"- **Verification Succeeded:** {overall_verification_outcome['verification_succeeded']}",
-            f"- **Outcome Summary:** {overall_verification_outcome['summary_text']}",
-            f"- **Unanswered Sub-questions:** {overall_verification_outcome['unanswered_sub_question_ids'] or 'None'}",
-            "",
-            "## Sub-question-wise Analysis",
+            "## Verified Findings",
         ]
+        if verified_findings:
+            for vf in verified_findings:
+                cit_text = "; ".join(vf.supporting_citations) if vf.supporting_citations else str(vf.supporting_source_ids)
+                lines.append(
+                    f"- **{vf.claim_id}** (`{vf.effective_status.upper()}` | confidence=`{vf.confidence_score:.2f} {vf.confidence_label}` | `{vf.sub_question_id}`): "
+                    f"{vf.claim_text}"
+                )
+                lines.append(f"  - Citations: {cit_text}")
+        else:
+            lines.append("- No supported or partially supported findings were established.")
+
+        lines.extend(["", "## Unanswered Questions"])
+        if unanswered_questions:
+            no_ev_entries = [uq for uq in unanswered_questions if uq.category == "no_evidence_retrieved"]
+            insuff_entries = [uq for uq in unanswered_questions if uq.category == "insufficient_evidence"]
+            claim_by_id = {c.claim_id: c for c in claim_evidence}
+            if no_ev_entries:
+                lines.append("### Questions With No Retrieved Evidence")
+                for uq in no_ev_entries:
+                    lines.append(
+                        f"- **{uq.sub_question_id}** (`{uq.overall_status}`): {uq.question_text} — {uq.reason}"
+                    )
+            if insuff_entries:
+                lines.append("### Evaluated Claims / Parts With Insufficient Evidence")
+                for uq in insuff_entries:
+                    lines.append(
+                        f"- **{uq.sub_question_id}** (`{uq.overall_status}`): {uq.question_text} — {uq.reason}"
+                    )
+                    for cid in uq.unsupported_claim_ids + uq.contradicted_claim_ids + uq.failed_claim_ids:
+                        ce = claim_by_id.get(cid)
+                        if ce is not None:
+                            lines.append(
+                                f"  - **{cid}** (`{ce.effective_status.upper()}` — not verified): {ce.claim_text}"
+                            )
+        else:
+            lines.append("- All sub-questions were answered with verified findings and no unsupported claims remain.")
+
+        lines.extend(
+            [
+                "",
+                "## Confidence and Limitations",
+                f"- **Overall Heuristic Confidence:** `{confidence_assessment['overall_score']:.2f} ({confidence_assessment['overall_label']})`",
+                f"- {confidence_assessment['assessment_text']}",
+                f"- **Heuristic Note:** {confidence_assessment.get('heuristic_disclaimer', 'Confidence scores reflect structured evidence heuristics, not factual truth probabilities.')}",
+            ]
+        )
+        major_lims = [
+            lim
+            for lim in limitations
+            if "not factual truth probabilities" not in lim.lower()
+            and "not probabilities of factual correctness" not in lim.lower()
+        ]
+        if major_lims:
+            for lim in major_lims:
+                lines.append(f"- {lim}")
+        else:
+            lines.append("- No additional major limitations recorded.")
+
+        lines.extend(
+            [
+                "",
+                "## Executive Summary",
+                executive_summary,
+                "",
+                "## Overall Verification Outcome",
+                f"- **Resolution Status:** {overall_verification_outcome['resolution_status']}",
+                f"- **Verification Succeeded:** {overall_verification_outcome['verification_succeeded']}",
+                f"- **Outcome Summary:** {overall_verification_outcome['summary_text']}",
+                f"- **Unanswered Sub-questions:** {overall_verification_outcome['unanswered_sub_question_ids'] or 'None'}",
+                "",
+                "## Sub-question-wise Analysis",
+            ]
+        )
 
         if not sub_reports:
             lines.append("- No sub-questions were supplied.")
@@ -1778,6 +2280,11 @@ class ReportSynthesizer:
                     remedy_bits.append(
                         f"State clearly that {context['unanswered_sq_ids']} remained unanswered/unverified with zero claims — "
                         "NEVER describe them as officially announced or confirmed."
+                    )
+                if "direct_answer" in str(first_val_err).lower():
+                    remedy_bits.append(
+                        "Ensure direct_answer cites valid supporting [SRC-*] IDs ONLY for supported/partially_supported claims, "
+                        "excludes unsupported assertions from factual prose, and states if no reliable answer could be established."
                     )
                 part_hint = (" " + " ".join(remedy_bits)) if remedy_bits else ""
                 retry_prompt = (

@@ -27,8 +27,10 @@ from .schemas import (
     StateTransitionRecord,
     SubQuestionReport,
     SynthesizedReport,
+    UnansweredQuestionEntry,
     UnresolvedClaimEntry,
     VerifiedEvidenceEntry,
+    VerifiedFindingEntry,
 )
 from .state_machine import (
     ClaimStateMachine,
@@ -70,6 +72,8 @@ __all__ = [
     "SubQuestionReport",
     "SynthesizedReport",
     "TransitionLogger",
+    "UnansweredQuestionEntry",
     "UnresolvedClaimEntry",
     "VerifiedEvidenceEntry",
+    "VerifiedFindingEntry",
 ]

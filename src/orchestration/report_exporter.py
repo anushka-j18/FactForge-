@@ -52,6 +52,51 @@ class ReportExporter:
             for clm in result.extracted_claims_metadata
             if isinstance(clm, dict)
         }
+        search_errors_by_sq: Dict[str, Dict[str, Any]] = {}
+        for s_err in summary.get("search_errors", []) or []:
+            if isinstance(s_err, dict):
+                sq_ref = str(s_err.get("sub_question_id", "")).strip()
+                if sq_ref:
+                    search_errors_by_sq[sq_ref] = s_err
+        claim_by_id = {c.claim_id: c for c in result.claims}
+
+        overall_conf = float(
+            summary.get(
+                "overall_confidence",
+                report.overall_confidence if report is not None else 0.0,
+            )
+        )
+        overall_label = str(
+            summary.get(
+                "overall_confidence_label",
+                report.overall_confidence_label if report is not None else "LOW",
+            )
+        )
+
+        # Direct Answer resolution (prefer synthesized direct_answer; deterministic fallback for legacy callers)
+        if summary.get("empty_retrieval") and (report is None or not report.verified_findings):
+            direct_answer_text = (
+                f"A reliable answer to '{result.original_query}' could not be established because "
+                "no usable sources or verified claims were retrieved."
+            )
+        elif report is not None and report.direct_answer.strip():
+            direct_answer_text = report.direct_answer.strip()
+        else:
+            verified_claims = [
+                c for c in result.claims if c.effective_status in ("supported", "partially_supported")
+            ]
+            if not verified_claims:
+                direct_answer_text = (
+                    f"A reliable answer to '{result.original_query}' could not be established from available evidence."
+                )
+            else:
+                snippets = [
+                    f"{c.claim_text.strip().rstrip('.')} [{', '.join(c.supporting_sources)}] ({c.claim_id})."
+                    if c.supporting_sources
+                    else f"{c.claim_text.strip().rstrip('.')} ({c.claim_id})."
+                    for c in verified_claims
+                ]
+                direct_answer_text = " ".join(snippets)
 
         lines: List[str] = [
             "# FactForge Verification Report",
@@ -62,15 +107,142 @@ class ReportExporter:
             "## 1. Original User Question",
             result.original_query or "_No query provided._",
             "",
-            "## 2. Executive Summary",
-            (
-                report.executive_summary
-                if report is not None
-                else "Synthesis was not generated for this run."
-            ),
+            "## 2. Direct Answer",
+            direct_answer_text,
             "",
-            "## 3. Research Sub-Questions",
+            "## 3. Verified Findings",
         ]
+
+        if report is not None and report.verified_findings:
+            for vf in report.verified_findings:
+                lines.append(
+                    f"- **{vf.claim_id}** (`{vf.effective_status.upper()}` | "
+                    f"confidence=`{vf.confidence_score:.2f} {vf.confidence_label}` | "
+                    f"`{vf.sub_question_id}`): {vf.claim_text}"
+                )
+                cit_parts = []
+                for sid in vf.supporting_source_ids:
+                    src_meta = sources_by_id.get(sid, {})
+                    title = src_meta.get("title") or src_meta.get("domain") or sid
+                    url = src_meta.get("url", "")
+                    cit_parts.append(f"`{sid}` ({title}" + (f" — {url})" if url else ")"))
+                if cit_parts:
+                    lines.append(f"  - Citations: {', '.join(cit_parts)}")
+        else:
+            fallback_verified = [
+                c for c in result.claims if c.effective_status in ("supported", "partially_supported")
+            ]
+            if fallback_verified:
+                for c in fallback_verified:
+                    lines.append(
+                        f"- **{c.claim_id}** (`{c.effective_status.upper()}` | "
+                        f"confidence=`{c.confidence.score:.2f} {c.confidence.label}` | "
+                        f"`{c.sub_question_id}`): {c.claim_text}"
+                    )
+                    if c.supporting_sources:
+                        lines.append(f"  - Citations: `{c.supporting_sources}`")
+            else:
+                lines.append("- No supported or partially supported findings were established.")
+
+        lines.extend(["", "## 4. Unanswered Questions"])
+        unanswered_entries = list(report.unanswered_questions) if report is not None else []
+        if unanswered_entries:
+            no_ev = [u for u in unanswered_entries if u.category == "no_evidence_retrieved"]
+            insuff = [u for u in unanswered_entries if u.category == "insufficient_evidence"]
+            if no_ev:
+                lines.append("### Questions With No Retrieved Evidence")
+                for u in no_ev:
+                    s_err = search_errors_by_sq.get(u.sub_question_id)
+                    err_note = (
+                        f" Search retrieval failed ({s_err.get('status', 'error')})."
+                        if s_err is not None
+                        else ""
+                    )
+                    lines.append(
+                        f"- **{u.sub_question_id}** (`{u.overall_status}`): {u.question_text} — "
+                        f"{u.reason}{err_note}"
+                    )
+            if insuff:
+                lines.append("### Evaluated Claims / Parts With Insufficient Evidence")
+                for u in insuff:
+                    lines.append(
+                        f"- **{u.sub_question_id}** (`{u.overall_status}`): {u.question_text} — {u.reason}"
+                    )
+                    for cid in u.unsupported_claim_ids + u.contradicted_claim_ids + u.failed_claim_ids:
+                        clm_obj = claim_by_id.get(cid)
+                        if clm_obj is not None:
+                            lines.append(
+                                f"  - **{cid}** (`{clm_obj.effective_status.upper()}` — not verified): {clm_obj.claim_text}"
+                            )
+        elif result.sub_questions and not result.claims:
+            lines.append("### Questions With No Retrieved Evidence")
+            for sq in result.sub_questions:
+                sq_id = str(sq.get("sub_question_id", ""))
+                q_text = str(sq.get("question_text", ""))
+                s_err = search_errors_by_sq.get(sq_id)
+                err_note = (
+                    f" Search retrieval failed ({s_err.get('status', 'error')})."
+                    if s_err is not None
+                    else ""
+                )
+                lines.append(
+                    f"- **{sq_id}** (`no_claims`): {q_text} — No usable claims or evidence were retrieved.{err_note}"
+                )
+        else:
+            lines.append(
+                "- All sub-questions were answered with verified findings and no unsupported claims remain."
+            )
+
+        heuristic_note = (
+            report.confidence_assessment.get("heuristic_disclaimer")
+            if report is not None and report.confidence_assessment
+            else None
+        ) or (
+            "Confidence scores reflect structured evidence heuristics (agreement, domain diversity, "
+            "domain authority heuristic, recency, retrieval signal), not a probability of factual correctness."
+        )
+        lines.extend(
+            [
+                "",
+                "## 5. Confidence and Limitations",
+                f"- **Overall Heuristic Confidence:** `{overall_conf:.2f} ({overall_label})`",
+            ]
+        )
+        if report is not None and report.confidence_assessment.get("assessment_text"):
+            lines.append(f"- {report.confidence_assessment['assessment_text']}")
+        lines.append(f"- **Heuristic Note:** {heuristic_note}")
+        lines.append("- **Major Limitations Affecting This Answer:**")
+        if result.validation and not result.validation.get("is_valid", True):
+            for err in result.validation.get("errors", []):
+                lines.append(f"  - [Validation Error] {err}")
+        if report is not None and report.limitations:
+            filtered_lims = [
+                lim
+                for lim in report.limitations
+                if "not factual truth probabilities" not in lim.lower()
+                and "not probabilities of factual correctness" not in lim.lower()
+            ]
+            if filtered_lims:
+                for lim in filtered_lims:
+                    lines.append(f"  - {lim}")
+            elif not result.validation or result.validation.get("is_valid", True):
+                lines.append("  - No additional major limitations recorded.")
+        elif not result.validation or result.validation.get("is_valid", True):
+            lines.append("  - No additional major limitations recorded.")
+
+        lines.extend(
+            [
+                "",
+                "## 6. Executive Summary",
+                (
+                    report.executive_summary
+                    if report is not None
+                    else "Synthesis was not generated for this run."
+                ),
+                "",
+                "## 7. Research Sub-Questions",
+            ]
+        )
 
         if report is not None and report.sub_question_reports:
             for sqr in report.sub_question_reports:
@@ -95,7 +267,7 @@ class ReportExporter:
         lines.extend(
             [
                 "",
-                "## 4. Sources Retrieved",
+                "## 8. Sources Retrieved",
                 f"- **Total Retrieved Sources:** {result.total_sources}",
                 f"- **Independent Sources Retained:** {result.independent_sources_count} `{result.independent_source_ids}`",
             ]
@@ -116,7 +288,7 @@ class ReportExporter:
         else:
             lines.append("- Detailed retrieved source metadata unavailable for this run.")
 
-        lines.extend(["", "## 5. Extracted Claims"])
+        lines.extend(["", "## 9. Extracted Claims"])
         if result.extracted_claims_metadata:
             for clm in result.extracted_claims_metadata:
                 alt_sources = clm.get("alternate_source_ids") or []
@@ -140,7 +312,7 @@ class ReportExporter:
         else:
             lines.append("- No extracted claims available.")
 
-        lines.extend(["", "## 6. Claim-by-Claim Verification Results"])
+        lines.extend(["", "## 10. Claim-by-Claim Verification Results"])
         if result.claims:
             for c in result.claims:
                 lines.append(
@@ -152,7 +324,7 @@ class ReportExporter:
         else:
             lines.append("- No claims evaluated.")
 
-        lines.extend(["", "## 7. Supporting and Contradicting Evidence"])
+        lines.extend(["", "## 11. Supporting and Contradicting Evidence"])
         if result.claims:
             for c in result.claims:
                 lines.append(
@@ -194,7 +366,7 @@ class ReportExporter:
         else:
             lines.append("- No claim-level evidence recorded.")
 
-        lines.extend(["", "## 8. Source Citations and URLs"])
+        lines.extend(["", "## 12. Source Citations and URLs"])
         if report is not None and report.source_citations:
             for cit in report.source_citations:
                 src_meta = sources_by_id.get(cit.source_id, {})
@@ -215,15 +387,7 @@ class ReportExporter:
         else:
             lines.append("- No supporting or contradicting source citations were established.")
 
-        lines.extend(["", "## 9. Confidence Scores and Confidence Breakdown"])
-        overall_conf = summary.get(
-            "overall_confidence",
-            report.overall_confidence if report is not None else 0.0,
-        )
-        overall_label = summary.get(
-            "overall_confidence_label",
-            report.overall_confidence_label if report is not None else "LOW",
-        )
+        lines.extend(["", "## 13. Confidence Scores and Confidence Breakdown"])
         lines.append(f"- **Overall Heuristic Confidence:** `{overall_conf:.2f} ({overall_label})`")
         if report is not None and report.confidence_assessment:
             lines.append(f"- {report.confidence_assessment.get('assessment_text', '')}")
@@ -242,7 +406,7 @@ class ReportExporter:
         lines.extend(
             [
                 "",
-                "## 10. Orchestration and Retry Information",
+                "## 14. Orchestration and Retry Information",
                 f"- **Total Dispatched Retries:** {summary.get('total_dispatched_retries', 0)}",
                 f"- **Resolved on Retry:** {summary.get('resolved_on_retry', 0)}",
                 f"- **Retry Exhausted Claims:** {summary.get('retry_exhausted', 0)}",
@@ -265,7 +429,7 @@ class ReportExporter:
                         f"updated_status=`{rh.updated_effective_status}`"
                     )
 
-        lines.extend(["", "## 11. Unresolved Claims and Unanswered Sub-Questions"])
+        lines.extend(["", "## 15. Unresolved Claims and Unanswered Sub-Questions"])
         unanswered_ids = (
             report.overall_verification_outcome.get("unanswered_sub_question_ids", [])
             if report is not None and report.overall_verification_outcome
@@ -289,7 +453,7 @@ class ReportExporter:
         lines.extend(
             [
                 "",
-                "## 12. Overall Verification Outcome",
+                "## 16. Overall Verification Outcome",
                 f"- **Pipeline Status:** `{result.status}`",
                 f"- **Pipeline Completed:** `{summary.get('pipeline_completed', result.status == 'completed')}`",
                 f"- **All Claims Terminal:** `{summary.get('all_claims_terminal', False)}`",
@@ -315,7 +479,7 @@ class ReportExporter:
             if timing_bits:
                 lines.append(f"- **Stage Timings:** `{timing_bits}`")
 
-        lines.extend(["", "## 13. Limitations and Final Conclusion", "### Models Actually Used"])
+        lines.extend(["", "## 17. Limitations and Final Conclusion", "### Models Actually Used"])
         if models_used:
             for key, val in models_used.items():
                 lines.append(f"- **{key}:** `{val}`")
@@ -359,7 +523,7 @@ class ReportExporter:
             conclusion = (
                 f"The verification pipeline completed execution (`resolution_status={summary.get('resolution_status', 'completed_with_unresolved')}`), "
                 f"but full verification did not succeed because {reason_clause}. "
-                "Review Section 11 and Section 7 before relying on incomplete findings."
+                "Review Supporting and Contradicting Evidence (Section 11) and Unresolved Claims (Section 15) before relying on incomplete findings."
             )
         else:
             conclusion = (
