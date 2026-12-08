@@ -1,0 +1,94 @@
+{
+  "original_query": "Is PostgreSQL or MongoDB better for a scalable SaaS application?",
+  "attempt_number": 1,
+  "is_re_research": false,
+  "sub_questions": [
+    {
+      "sub_question_id": "SUB-001",
+      "question_text": "How do PostgreSQL and MongoDB compare in ACID transaction guarantees for multi-tenant SaaS?",
+      "search_queries_used": [
+        "PostgreSQL multi-tenant SaaS ACID compliance isolation levels",
+        "MongoDB multi-document ACID transactions limitations SaaS"
+      ]
+    },
+    {
+      "sub_question_id": "SUB-002",
+      "question_text": "What are the horizontal and vertical scaling benchmarks for PostgreSQL vs MongoDB write workloads?",
+      "search_queries_used": [
+        "PostgreSQL write scaling partitioning Citus benchmark",
+        "MongoDB sharding write throughput high concurrency benchmark"
+      ]
+    },
+    {
+      "sub_question_id": "SUB-003",
+      "question_text": "How do JSON/document querying and schema flexibility compare in PostgreSQL JSONB vs MongoDB?",
+      "search_queries_used": [
+        "PostgreSQL JSONB GIN indexing performance vs MongoDB BSON",
+        "MongoDB flexible schema SaaS migration schema validation"
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "source_id": "SRC-001",
+      "url": "https://www.postgresql.org/docs/16/runtime-config-wal.html",
+      "domain": "postgresql.org",
+      "title": "PostgreSQL 16 Documentation: Write Ahead Log",
+      "published_date": "2023-09-14",
+      "raw_text": "PostgreSQL 16 improves vacuum performance and write concurrency. Specifically, vacuum freezing performance in version 16 reduces index bloat during concurrent writes, preserving throughput on multi-tenant workloads. PostgreSQL enforces strict serializable snapshot isolation.",
+      "fetched_at": "2026-09-26T04:45:00Z",
+      "is_independent": true
+    },
+    {
+      "source_id": "SRC-002",
+      "url": "https://www.mongodb.com/docs/manual/core/transactions/",
+      "domain": "mongodb.com",
+      "title": "MongoDB Manual: Multi-Document ACID Transactions",
+      "published_date": "2024-01-10",
+      "raw_text": "MongoDB supports multi-document transactions across distributed replica sets and sharded clusters. In version 4.0 and later, transactions provide snapshot isolation. MongoDB transactions scale without latency degradation for standard document operations.",
+      "fetched_at": "2026-09-26T04:45:01Z",
+      "is_independent": true
+    },
+    {
+      "source_id": "SRC-003",
+      "url": "https://www.vldb.org/pvldb/vol14/benchmarks-nosql-rdbms.pdf",
+      "domain": "vldb.org",
+      "title": "VLDB Benchmark: Distributed Transaction Latency in Document vs Relational Stores",
+      "published_date": "2022-08-15",
+      "raw_text": "Independent testing demonstrates that distributed transactions across sharded MongoDB clusters incur significant latency penalties under write contention. While unindexed document writes show high throughput, cross-shard transaction coordination increases latency by up to 300% compared to local single-document commits.",
+      "fetched_at": "2026-09-26T04:45:02Z",
+      "is_independent": true
+    }
+  ],
+  "extracted_claims": [
+    {
+      "claim_id": "CLM-001",
+      "sub_question_id": "SUB-001",
+      "source_id": "SRC-001",
+      "claim_text": "PostgreSQL 16 improves vacuum performance and write concurrency.",
+      "exact_quote": "vacuum freezing performance in version 16 reduces index bloat during concurrent writes",
+      "confidence_at_retrieval": 0.95
+    },
+    {
+      "claim_id": "CLM-002",
+      "sub_question_id": "SUB-002",
+      "source_id": "SRC-002",
+      "claim_text": "MongoDB transactions scale without latency degradation for standard document operations.",
+      "exact_quote": "MongoDB transactions scale without latency degradation for standard document operations.",
+      "confidence_at_retrieval": 0.90
+    },
+    {
+      "claim_id": "CLM-003",
+      "sub_question_id": "SUB-002",
+      "source_id": "SRC-003",
+      "claim_text": "Cross-shard transaction coordination in MongoDB increases latency under write contention compared to single-document commits.",
+      "exact_quote": "cross-shard transaction coordination increases latency by up to 300% compared to local single-document commits",
+      "confidence_at_retrieval": 0.92
+    }
+  ],
+  "metadata": {
+    "total_sources": 3,
+    "total_claims": 3,
+    "status": "ready_for_verification"
+  }
+}
